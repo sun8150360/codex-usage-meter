@@ -22,6 +22,14 @@ public class LiveTest {
     object group=((System.Collections.IList)Get(form,"groups"))[0];
     return (string)RunValue("SpeedLabel",group);
  }
+ static void PaintTest(){
+    using(var bitmap=new Bitmap(form.ClientSize.Width,form.ClientSize.Height))
+    using(var gr=Graphics.FromImage(bitmap))Run("PaintPanel",gr);
+ }
+ static void ClickAt(int x,int y){
+    float scale=(float)Get(form,"factor");
+    Run("OnMouseClick",new MouseEventArgs(MouseButtons.Left,1,(int)(x*scale),(int)(y*scale),0));
+ }
  [STAThread]public static void Main(){
     Application.EnableVisualStyles();
     Application.SetCompatibleTextRenderingDefault(false);
@@ -95,6 +103,13 @@ public class LiveTest {
        }
        if(phase==4&&CurrentSpeed()=="当前：快速"){
          Assert(form.Text.Contains("90.0000%"),"speed updates without new usage or changed balance");
+         form.ClientSize=new Size(490,558);
+         PaintTest();ClickAt(59,(int)Get(form,"taskY")+52);PaintTest();
+         Assert(Get(form,"selected")!=null,"open narrow detail from conversation");
+         ClickAt((int)Get(form,"W")-60,286);PaintTest();
+         Assert((bool)Get(form,"fastOnly"),"fast filter click and empty result");
+         ClickAt(47,76);PaintTest();
+         Assert(Get(form,"selected")==null,"back from history");
          t.GetField("turns",A).SetValue(form,true);Run("Rebuild");
          Assert(CurrentSpeed()=="本轮：标准","past turn retains its actual speed");
          Console.WriteLine("Tested release binary. Elapsed approx. "+ticks*150+" ms");

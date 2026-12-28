@@ -8,6 +8,7 @@ internal sealed class Reading
 {
     internal UsageRow Row;
     internal string Chat, Label, Turn;
+    internal int TurnNumber;
     internal DateTime At { get {return Row.Time;} }
     internal long Tokens { get {return Row.Input + Row.Output;} }
     internal double Value;
@@ -180,6 +181,36 @@ internal sealed class Meter
         var s=(r.Tier??"").ToLowerInvariant();
         return s=="priority"||s=="fast"?"快速":s=="ultrafast"||s=="ultra_fast"?"极速":s=="default"||s=="standard"?"标准":"未标速度";
     }
+    internal static string ModelName(UsageRow r)
+    {
+        string model=r==null?"":(r.Model??"").Trim();
+        if(model.Length==0)return "模型未记录";
+        if(!model.StartsWith("gpt-",StringComparison.OrdinalIgnoreCase))return model;
+        string[] parts=model.Split('-');
+        string name="GPT-"+parts[1];
+        for(int i=2;i<parts.Length;i++){
+            string s=parts[i];
+            if(s.Length>0)name+=" "+Char.ToUpperInvariant(s[0])+s.Substring(1);
+        }
+        return name;
+    }
+    internal static string EffortName(UsageRow r)
+    {
+        string e=r==null?"":(r.Effort??"").Trim();
+        switch(e.ToLowerInvariant()){
+            case "":return "未记录";
+            case "none":return "关闭";
+            case "minimal":return "最低";
+            case "low":return "低";
+            case "medium":return "中";
+            case "high":return "高";
+            case "xhigh":return "极高";
+            case "max":return "Max";
+            case "ultra":return "Ultra";
+            case "persistent":return "Persistent";
+            default:return e;
+        }
+    }
 
     static bool HasWeek(UsageRow r)
     {
@@ -238,6 +269,7 @@ internal sealed class Meter
             if(!String.IsNullOrEmpty(r.FileId)&&!String.IsNullOrEmpty(r.ParentId)&&r.ParentId!=r.FileId)parents[r.FileId]=r.ParentId;
         DateTime midnight=now.Date,dayBefore=midnight.AddDays(-1),yesterdayEnd=now.AddDays(-1);
         Cycle current=null;
+        var numbers=new Dictionary<string,Dictionary<string,int>>();
         // Only the first observation of a newer reset switches buckets. Late replies
         // carrying the previous reset cannot switch the estimate back to that bucket.
         foreach(var r in related)
@@ -273,6 +305,12 @@ internal sealed class Meter
                 title="会话 "+chat.Substring(Math.Max(0,chat.Length-5));
             title=title.Replace('\r',' ').Replace('\n',' ').Replace('\t',' ').Trim();
             var item=new Reading{Row=r,Chat=chat,Label=title,Turn=chat+"|"+(r.Turn??""),Value=w};
+            if(!String.IsNullOrEmpty(r.Turn)){
+                Dictionary<string,int> turns;
+                if(!numbers.TryGetValue(chat,out turns))numbers[chat]=turns=new Dictionary<string,int>();
+                if(!turns.ContainsKey(r.Turn))turns[r.Turn]=turns.Count+1;
+                item.TurnNumber=turns[r.Turn];
+            }
             m.All.Add(item);
             if(belongs){m.Events.Add(item);m.WeeklyTokens+=item.Tokens;if(w<=0)m.Unknown++;}
         }
@@ -285,13 +323,110 @@ internal sealed class Meter
     }
 }
 
+// Offline reference prices in USD per million tokens, 2026-12-28.
+// Kept separate from the historical quota calibration used by Weight().
+internal static class ApiPrice
+{
+    internal const decimal YuanPerDollar=6.7017m;
+    internal static decimal? Dollars(UsageRow r)
+    {
+        string model=(r.Model??"").ToLowerInvariant();
+        decimal input;
+        switch(model){
+            case "gpt-6.3-astra":case "gpt-6.2-astra":input=8m;break;
+            case "gpt-6.2-sol":input=2m;break;
+            case "gpt-6.1-terra":input=1m;break;
+            case "gpt-6-luna":input=.10m;break;
+            default:return null;
+        }
+        decimal tier;
+        switch((r.Tier??"").ToLowerInvariant()){
+            case "standard":case "default":case "auto":tier=1m;break;
+            case "fast":case "priority":tier=2m;break;
+            case "ultrafast":case "ultra_fast":
+                if(model!="gpt-6.2-astra"&&model!="gpt-6.2-sol")return null;
+                tier=3m;break;
+            default:return null;
+        }
+        bool longer=r.Input>272000;
+        decimal rate=input*tier*(longer?2m:1m);
+        decimal cached=rate*(model=="gpt-6-luna"?.1m:.05m);
+        decimal output=input*5m*tier*(longer?1.5m:1m);
+        long read=Math.Min(r.Input,Math.Max(0,r.Cached));
+        long write=Math.Min(r.Input-read,Math.Max(0,r.CacheWrite));
+        return ((r.Input-read-write)*rate+read*cached+write*rate*1.25m+r.Output*output)/1000000m;
+    }
+    internal static string Label(decimal? cny)
+    {
+        if(!cny.HasValue)return "估价缺失";
+        if(cny.Value>0&&cny.Value<.01m)return "<¥0.01";
+        return "约 ¥"+cny.Value.ToString("N2",CultureInfo.InvariantCulture);
+    }
+}
+
+// One interval per consecutive configuration in a turn, independently for each task.
+internal sealed class ModeInterval
+{
+    internal Reading First,Last;
+    internal string Speed,Model,Effort;
+    internal bool Child {get{return First.Row.FileId!=First.Chat;}}
+    internal bool Fast {get{return Speed=="快速"||Speed=="极速";}}
+    internal string Rounds {
+        get{
+            int a=First.TurnNumber,b=Last.TurnNumber;
+            if(a==0)return "—";
+            return a==b?a.ToString():a+"–"+b;
+        }
+    }
+    internal static List<ModeInterval> Compact(List<ModeInterval> history,bool children)
+    {
+        var result=new List<ModeInterval>();
+        ModeInterval prev=null;
+        foreach(var s in history.Where(s=>s.Child==children).Reverse()){
+            if(prev!=null&&prev.Last.Row.FileId==s.First.Row.FileId&&prev.Last.TurnNumber>0
+                &&s.First.TurnNumber==prev.Last.TurnNumber+1&&prev.First.At.Date==s.Last.At.Date
+                &&prev.Speed==s.Speed&&prev.Model==s.Model&&prev.Effort==s.Effort){
+                prev.Last=s.Last;
+            }else{
+                prev=(ModeInterval)s.MemberwiseClone();
+                result.Add(prev);
+            }
+        }
+        result.Reverse();
+        return result;
+    }
+    internal static List<ModeInterval> Build(List<Reading> items)
+    {
+        var intervals=new List<ModeInterval>();
+        var active=new Dictionary<string,ModeInterval>();
+        foreach(var item in items){
+            var r=item.Row;
+            ModeInterval segment;
+            string file=r.FileId??"";
+            if(!active.TryGetValue(file,out segment)||segment.First.Turn!=item.Turn
+                ||segment.First.Row.Tier!=r.Tier||segment.First.Row.Model!=r.Model
+                ||segment.First.Row.Effort!=r.Effort||String.IsNullOrEmpty(r.Turn)){
+                segment=new ModeInterval{First=item,Speed=Meter.Mode(r),Model=Meter.ModelName(r),Effort=Meter.EffortName(r)};
+                active[file]=segment;
+                intervals.Add(segment);
+            }
+            segment.Last=item;
+        }
+        intervals.Reverse();
+        return intervals.OrderByDescending(i=>i.Last.At).ToList();
+    }
+}
+
 internal sealed class Group
 {
     internal string Id,Title;
     internal List<Reading> Items;
     internal DateTime First,Last;
     internal long Recent,Total;
-    internal string Speed;
+    internal string Speed,Model,Effort;
+    internal decimal? Yuan;
+    List<ModeInterval> history;
+    internal List<ModeInterval> History {get{return history??(history=ModeInterval.Build(Items));}}
     Group(string id,List<Reading> data,Meter m,bool turns)
     {
         DateTime now=m.Now;
@@ -303,7 +438,12 @@ internal sealed class Group
         if(!turns&&m.Settings.TryGetValue(root,out setting)&&(speed==null||setting.Time>=speed.Time))
             speed=setting;
         Speed=speed==null?"未标速度":Meter.Mode(speed);
+        Model=Meter.ModelName(speed);
+        Effort=Meter.EffortName(speed);
         Total=data.Sum(i=>i.Tokens);
+        decimal? dollars=0m;
+        foreach(var item in data)dollars+=ApiPrice.Dollars(item.Row);
+        Yuan=dollars*ApiPrice.YuanPerDollar;
         DateTime cutoff=now.AddSeconds(-60);
         Recent=data.Where(i=>i.At>cutoff && i.At<=now).Sum(i=>i.Tokens);
     }

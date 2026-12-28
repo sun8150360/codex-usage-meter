@@ -11,8 +11,8 @@ using Map = System.Collections.Generic.Dictionary<string, object>;
 public sealed class UsageRow
 {
     public DateTime Time;
-    public string FileId, ParentId, Account, Turn, Model, Plan, Tier;
-    public long Input, Cached, Output;
+    public string FileId, ParentId, Account, Turn, Model, Plan, Tier, Effort;
+    public long Input, Cached, CacheWrite, Output;
     public long Reset;
     public double Used = -1;
 }
@@ -43,9 +43,10 @@ public sealed class UsageReader
         public DateTime Modified, Created, Started;
         public bool HasMeta, OtherProvider;
         public string Id = "", Parent = "", Account = "", Turn = "", Model = "";
-        public string Tier;
+        public string Tier, Effort;
+        public bool Reviewing;
         public UsageRow LastSetting;
-        public long Input, Cached, Output;
+        public long Input, Cached, CacheWrite, Output;
         public bool HaveTotal;
         public int BadLines;
         public readonly List<UsageRow> Rows = new List<UsageRow>();
@@ -251,17 +252,26 @@ public sealed class UsageReader
         return false;
     }
 
-    // Keep settings separate from token samples. Switching speed must not change past costs.
-    private static void ReadSpeed(Cursor c, Map row, Map settings)
+    // Snapshot the latest configuration independently of previously emitted token samples.
+    private static void ReadSettings(Cursor c, Map row, Map settings, bool context)
     {
-        if (settings == null || !settings.ContainsKey("service_tier")) return;
+        if (settings == null) return;
         long ordinal = Number(row, "ordinal", -1);
         if (ordinal >= 0 && ordinal < c.SkipBefore) return;
         DateTime at = ParseTime(Text(row, "timestamp"));
         if (at < c.Started || (c.LastSetting != null && at < c.LastSetting.Time)) return;
-        c.Tier = settings["service_tier"] as string;
+        Map nested = Sub(Sub(settings, "collaboration_mode"), "settings");
+        string model = Text(settings, "model");
+        if (model.Length == 0) model = Text(nested, "model");
+        if (context) c.Reviewing = model == "codex-auto-review";
+        if (model == "codex-auto-review") return;
+        if (model.Length != 0 && model != c.Model) { c.Model = model; c.Effort = null; }
+        if (settings.ContainsKey("service_tier")) c.Tier = settings["service_tier"] as string;
+        if (settings.ContainsKey("effort")) c.Effort = Text(settings, "effort");
+        else if (settings.ContainsKey("reasoning_effort")) c.Effort = Text(settings, "reasoning_effort");
+        else if (nested != null && nested.ContainsKey("reasoning_effort")) c.Effort = Text(nested, "reasoning_effort");
         c.LastSetting = new UsageRow { FileId=c.Id, Account=c.Account, ParentId=c.Parent,
-                                     Tier=c.Tier, Time=at };
+                                     Model=c.Model, Effort=c.Effort, Tier=c.Tier, Time=at };
     }
 
     private void Consume(Cursor c, byte[] bytes, int start, int len, JavaScriptSerializer parser)
@@ -298,8 +308,7 @@ public sealed class UsageReader
         if (c.OtherProvider) return;
         if (type == "turn_context")
         {
-            c.Model = Text(p, "model");
-            if (c.Model != "codex-auto-review") ReadSpeed(c, row, p);
+            ReadSettings(c, row, p, true);
             c.Turn = Text(p, "root_turn_id");
             if (c.Turn.Length == 0) c.Turn = Text(p, "turn_id");
             return;
@@ -307,7 +316,7 @@ public sealed class UsageReader
         if (type != "event_msg") return;
         if (Text(p, "type") == "thread_settings_applied")
         {
-            ReadSpeed(c, row, Sub(p, "thread_settings"));
+            ReadSettings(c, row, Sub(p, "thread_settings"), false);
             return;
         }
         if (Text(p, "type") != "token_count") return;
@@ -320,32 +329,37 @@ public sealed class UsageReader
         string bucket = Text(limits, "limit_id");
         var sample = new UsageRow {
             FileId = c.Id, Time = time, ParentId = c.Parent, Account = c.Account,
-            Turn = c.Turn, Model = c.Model, Plan = Text(limits, "plan_type"), Tier = c.Tier
+            Turn = c.Turn, Model = c.Model, Plan = Text(limits, "plan_type"), Tier = c.Tier, Effort = c.Effort
         };
         Map info = Sub(p, "info"), total = Sub(info, "total_token_usage"), last = Sub(info, "last_token_usage");
         // On the first event of a fork, totals may include its parent's work.
         long input = Number(last, "input_tokens"), cached = Number(last, "cached_input_tokens");
+        long written = Number(last, "cache_write_input_tokens");
         long output = Number(last, "output_tokens");
         if (total != null && total.ContainsKey("input_tokens") && total.ContainsKey("output_tokens"))
         {
             long ti = Number(total, "input_tokens"), tc = Number(total, "cached_input_tokens");
+            long tw = Number(total, "cache_write_input_tokens");
             long to = Number(total, "output_tokens");
             if (c.HaveTotal && ti >= c.Input && tc >= c.Cached && to >= c.Output)
             {
                 input = ti - c.Input;
                 cached = tc - c.Cached;
+                if (total.ContainsKey("cache_write_input_tokens") && tw >= c.CacheWrite) written = tw - c.CacheWrite;
                 output = to - c.Output;
             }
             c.Input = ti;
             c.Cached = tc;
+            c.CacheWrite = tw;
             c.Output = to;
             c.HaveTotal = true;
         }
         if (time < cutoff || (bucket.Length > 0 && bucket != "codex")) return;
-        if (c.Model != "codex-auto-review")
+        if (!c.Reviewing)
         {
             sample.Input = Math.Max(0, input);
             sample.Cached = Math.Min(sample.Input, Math.Max(0, cached));
+            sample.CacheWrite = Math.Min(sample.Input-sample.Cached, Math.Max(0, written));
             sample.Output = Math.Max(0, output);
         }
         Map weekly = Sub(limits, "primary");

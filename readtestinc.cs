@@ -15,7 +15,7 @@ class IncrementTest {
         string meta=Row("session_meta","\"id\":\"child\",\"parent_thread_id\":\"root\",\"creator_account_id\":\"acct\",\"subagent_history_start_ordinal\":3");
         string m=meta+Row("session_meta","\"id\":\"parent\"")+Count(21,21,8);
         m+=Row("event_msg","\"type\":\"thread_settings_applied\",\"thread_settings\":{\"service_tier\":\"priority\"}");
-        m+=Row("turn_context","\"model\":\"gpt-6.3-astra\",\"turn_id\":\"a\",\"root_turn_id\":\"b\"");
+        m+=Row("turn_context","\"model\":\"gpt-6.3-astra\",\"effort\":\"high\",\"turn_id\":\"a\",\"root_turn_id\":\"b\"");
         m+=Row("response_item","\"data\":\""+new String('a',3145728)+"\"");
         m+=Count(28,7,9)+Count(28,7,9);
         string half=Count(33,5,10);
@@ -33,10 +33,17 @@ class IncrementTest {
         v=r.Scan();Confirm(v.Count==4&&v.Last().Input==6&&v.Last().Used==11,"skip separate bucket");
         File.AppendAllText(p,Row("turn_context","\"model\":\"codex-auto-review\"")+Count(50,4,12));
         v=r.Scan();Confirm(v.Count==5&&v.Last().Input==0&&v.Last().Output==0&&v.Last().Used==12,"auto-review");
+        File.AppendAllText(p,Row("event_msg","\"type\":\"thread_settings_applied\",\"thread_settings\":{\"model\":\"codex-auto-review\",\"reasoning_effort\":\"low\"}"));
+        v=r.Scan();Confirm(r.LatestSettings.Single().Model=="gpt-6.3-astra"&&r.LatestSettings.Single().Effort=="high","auto review leaves main settings intact");
+        File.AppendAllText(p,Row("event_msg","\"type\":\"thread_settings_applied\",\"thread_settings\":{\"model\":\"gpt-6.2-sol\",\"reasoning_effort\":\"ultra\"}"));
+        v=r.Scan();Confirm(v[0].Effort=="high"&&r.LatestSettings.Single().Effort=="ultra"&&r.LatestSettings.Single().Model=="gpt-6.2-sol","current configuration separate from previous samples");
         File.AppendAllText(p,Row("event_msg","\"type\":\"thread_settings_applied\",\"thread_settings\":{\"service_tier\":\"default\"}"));
         v=r.Scan();Confirm(v.Count==5&&r.LatestSettings.Single().Tier=="default"&&v[0].Tier=="priority","settings only event preserves earlier speeds");
+        Confirm(r.LatestSettings.Single().Effort=="ultra","partial speed change retains reasoning effort");
         File.WriteAllText(p,meta+Count(4,4,1));
         v=r.Scan();Confirm(r.LatestSettings.Count==0,"dropped settings from replaced log");
-        v=r.Scan();Confirm(v.Count==1&&v.Last().Input==4&&v.Last().Used==1,"log replacement");
+        Confirm(v.Count==1&&v.Last().Input==4&&v.Last().Used==1,"log replacement");
+        File.AppendAllText(p,Count(10,6,2).Replace("\"cached_input_tokens\":5","\"cached_input_tokens\":5,\"cache_write_input_tokens\":2"));
+        Confirm(r.Scan().Last().CacheWrite==2,"read cache write tokens separately");
     }
 }

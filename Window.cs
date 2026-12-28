@@ -12,7 +12,7 @@ using System.Reflection;
 
 [assembly: AssemblyTitle("Codex 周额度")]
 [assembly: AssemblyDescription("本机用量与分任务估算")]
-[assembly: AssemblyVersion("6.0.0.0")]
+[assembly: AssemblyVersion("8.0.0.0")]
 
 internal sealed class Dashboard : Form
 {
@@ -36,6 +36,8 @@ internal sealed class Dashboard : Form
     int sort;
     List<Group> groups=new List<Group>();
     int comparePage;
+    int modePage,modeLast;
+    bool fastOnly,showChildren;
     int period=30,page;
     DateTime? marked;
     string selected=null, failure=null;
@@ -267,6 +269,7 @@ internal sealed class Dashboard : Form
     {
         base.OnMouseWheel(e);
         if(compare&&m!=null){comparePage=Math.Max(0,Math.Min(comparePage-Math.Sign(e.Delta),LastHistoryPage()));Invalidate();return;}
+        if(!small&&!help&&selected!=null){modePage=Math.Max(0,Math.Min(modePage-Math.Sign(e.Delta),modeLast));Invalidate();return;}
         if(!small&&!help&&!compare&&selected==null&&d!=null){page=Math.Max(0,Math.Min(page-Math.Sign(e.Delta),(groups.Count-1)/PageSize));Invalidate();}
     }
     protected override void OnKeyDown(KeyEventArgs e)
@@ -300,12 +303,11 @@ internal sealed class Dashboard : Form
         if(help){Explain();return;}
         if(compare&&m!=null&&m.Active!=null){ComparePage();return;}
         if(failure!=null||m==null||d==null){Empty();return;}
-        Summary();RangeMenu();Metrics();
-        if(selected==null){Trend();Tasks();}
+        if(selected==null){Summary();RangeMenu();Metrics();Trend();Tasks();}
         else Detail(groups.First(z=>z.Id==selected));
         Foot();
     }
-    string Stamp(DateTime t){return t.ToString(t.Date==m.Now.Date?"HH:mm:ss":"MM/dd HH:mm");}
+    string Stamp(DateTime t){return t.ToString(t.Date==m.Now.Date?"HH:mm":"MM/dd HH:mm");}
     void Empty()
     {
         int y=small?53:H/2-54;
@@ -450,15 +452,26 @@ internal sealed class Dashboard : Form
         if(rows.Length==0)Txt("暂无本机用量记录",Side,taskY+46,Inner,H-taskY-111,15,Gray,false,1);
         for(int j=0;j<rows.Length;j++){
             Group row=rows[j];int y=taskY+45+j*rowH;
-            if(Hot(Side-5,y,Inner+10,rowH,delegate{selected=row.Id;}))Block(Side-5,y,Inner+10,rowH,Light,6);
+            if(Hot(Side-5,y,Inner+10,rowH,delegate{OpenDetail(row);}))Block(Side-5,y,Inner+10,rowH,Light,6);
             int textY=y+(rowH-45)/2;
-            Txt(row.Title,Side-1,textY,Inner-178,24,15,Ink,true);
-            string format=row.First.Date!=row.Last.Date?"MM/dd HH:mm":"HH:mm:ss";
-            string sub=(row.First.Date==row.Last.Date&&row.First.Date!=m.Now.Date?row.First.ToString("M/d "):"")+row.First.ToString(format)+" – "+row.Last.ToString(format);
-            Txt(SpeedLabel(row),Side-1,textY+21,78,22,13,Ink,true);
-            Txt(sub,Side+73,textY+21,Inner-247,22,13,Gray);
+            bool dated=row.First.Date!=row.Last.Date;
+            string fmt=dated?"MM/dd HH:mm":"HH:mm";
+            string time=(row.First.Date==row.Last.Date&&row.First.Date!=m.Now.Date?row.First.ToString("M/d "):"")+row.First.ToString(fmt)+" – "+row.Last.ToString(fmt);
+            int timeWidth=dated?168:row.First.Date==m.Now.Date?88:123;
+            if(W<558&&dated){time=row.Last.ToString("MM/dd HH:mm");timeWidth=86;}
+            Txt(row.Title,Side-1,textY,Inner-172-timeWidth,24,15,Ink,true);
+            Txt(time,RightEdge-166-timeWidth,textY,timeWidth,23,13,Gray,false,2);
+            Txt(SpeedLabel(row),Side-1,textY+21,73,22,13,Ink,true);
+            bool compact=W<536;
+            string profile=row.Model+(compact?" · ":"   ·   推理：")+row.Effort;
+            Txt(profile,Side+70,textY+21,Inner-278,22,compact&&row.Effort.Length>5?12:13,Gray);
             Txt(Meter.Units(row.Recent)+" Token/分",RightEdge-183,textY,170,24,16,Teal,true,2);
-            Txt((turns?"本次累计 ":"对话累计 ")+Meter.Units(row.Total),RightEdge-188,textY+21,174,22,13,Ink,false,2);
+            string price=ApiPrice.Label(row.Yuan);
+            int priceWidth=price.Length>11?101:price.Length>10?89:price.Length>8?79:68;
+            string total=Meter.Units(row.Total);
+            string prefix=priceWidth>80||total.Length>6?"累计 ":turns?"本次累计 ":"对话累计 ";
+            Txt(prefix+total,RightEdge-211,textY+21,193-priceWidth,22,13,Ink,false,2);
+            Txt(price,RightEdge-priceWidth-13,textY+21,priceWidth,22,13,Gray,false,2);
             Txt("›",RightEdge-11,textY+5,13,30,18,Gray,false,2);
         }
         if(page>0)Btn("上一页",Side-4,H-56,66,25,delegate{page--;},false,true);
@@ -470,31 +483,78 @@ internal sealed class Dashboard : Form
         if(row.Speed=="未标速度")return "速度未记录";
         return (turns?"本轮：":"当前：")+row.Speed;
     }
+    void OpenDetail(Group row)
+    {
+        selected=row.Id;modePage=0;fastOnly=false;
+        showChildren=row.History.All(s=>s.Child);
+        paused=null;
+    }
     void Detail(Group row)
     {
-        int top=284;
-        int step=Math.Min(66,(H-top-118)/4);
-        Rule(top-6);
-        Btn("‹ 返回",Side,top+6,65,30,delegate{selected=null;});
-        Txt(row.Title,Side+76,top+6,Inner-176,30,16,Ink,true);
-        Txt(SpeedLabel(row),RightEdge-97,top+6,97,30,15,Teal,true,2);
-        Txt(Stamp(row.First)+" – "+Stamp(row.Last)+"    共 "+row.Items.Count+" 条用量记录",Side-1,top+39,Inner,25,14,Gray);
+        Btn("‹ 返回",Side,62,65,30,delegate{selected=null;});
+        Txt(row.Title,Side+75,62,Inner-75,30,17,Ink,true);
+        Txt(SpeedLabel(row),Side-1,96,89,27,16,Teal,true);
+        Txt(row.Model+"   ·   推理强度："+row.Effort,Side+87,96,Inner-87,27,16,Ink,true);
+        string range=row.First.ToString("MM/dd HH:mm")+" – "+row.Last.ToString(row.First.Date==row.Last.Date?"HH:mm":"MM/dd HH:mm");
+        Txt(range,Side-1,124,Inner-215,23,13,Gray);
+        Txt("API 折合人民币  "+ApiPrice.Label(row.Yuan),RightEdge-219,123,219,25,15,Teal,true,2);
+        Rule(152);
         long input=row.Items.Sum(z=>z.Row.Input),cache=row.Items.Sum(z=>z.Row.Cached),output=row.Items.Sum(z=>z.Row.Output);
-        int x=Side;
-        foreach(var pair in new[]{Tuple.Create("未缓存输入",input-cache),Tuple.Create("缓存输入",cache),Tuple.Create("输出（含推理）",output)}){
-            Txt(pair.Item1,x,top+68,Inner/3,23,14,Gray);
-            Txt(Meter.Units(pair.Item2),x,top+90,Inner/3,32,21,Ink,true,0,true);x+=Inner/3;
+        var labels=new[]{turns?"本次提问累计":"对话累计","最近 60 秒","占本机全部用量","未缓存输入","缓存输入","输出（含推理）"};
+        var values=new[]{Meter.Units(row.Total),Meter.Units(row.Recent),(100d*row.Total/m.All.Sum(e=>e.Tokens)).ToString("F2")+"%",
+                         Meter.Units(input-cache),Meter.Units(cache),Meter.Units(output)};
+        for(int i=0;i<6;i++){
+            int col=i%3,x=Side+col*Inner/3,y=157+i/3*53;
+            if(i==1||i==2)Line(x,162,x,255,Muted);
+            if(col>0)x+=14;
+            Txt(labels[i],x-1,y,Inner/3-14,21,13,Gray);
+            Txt(values[i],x-2,y+19,Inner/3-12,27,19,i<2?Teal:Ink,true,0,true);
         }
-        string models=String.Join("  /  ",row.Items.Select(z=>(z.Row.Model??"?").Replace("gpt-","")+" "+Meter.Mode(z.Row)).Distinct());
-        int pos=top+124;
-        Txt("历史模型与速度",Side,pos,115,25,14,Gray);
-        Txt(models,Side+115,pos,Inner-115,25,14,Ink,false,2);
-        Txt("最近 60 秒",Side,pos+step,195,25,14,Gray);
-        Txt(Meter.Units(row.Recent)+" Token",W/2,pos+step,W/2-Side,25,17,Teal,true,2,true);
-        Txt(turns?"本次提问累计":"对话累计",Side,pos+step*2,190,25,14,Gray);
-        Txt(Meter.Units(row.Total)+" Token",W/2,pos+step*2,W/2-Side,25,17,Ink,true,2,true);
-        if(H>626)Txt("占本机全部用量",Side,pos+step*3,203,25,14,Gray);
-        if(H>626)Txt((100d*row.Total/m.All.Sum(e=>e.Tokens)).ToString("F2")+"%",W/2,pos+step*3,W/2-Side,25,17,Ink,true,2,true);
+        Rule(265);
+        ModeHistory(row);
+    }
+    void ModeHistory(Group row)
+    {
+        bool hasChildren=row.History.Any(s=>s.Child);
+        if(!hasChildren)showChildren=false;
+        Txt("历史模型与速度",Side-1,274,Inner-243,30,16,Ink,true);
+        if(hasChildren){
+            Btn("主对话",RightEdge-235,274,68,30,delegate{showChildren=false;modePage=0;},!showChildren);
+            Btn("子任务",RightEdge-162,274,68,30,delegate{showChildren=true;modePage=0;},showChildren);
+        }
+        Btn("只看快速",RightEdge-85,274,85,30,delegate{fastOnly=!fastOnly;modePage=0;},fastOnly);
+        var rows=ModeInterval.Compact(row.History,showChildren).Where(s=>!fastOnly||s.Fast).ToList();
+        int count=Math.Max(1,(H-408)/43);
+        modeLast=Math.Max(0,(rows.Count-1)/count);
+        modePage=Math.Max(0,Math.Min(modePage,modeLast));
+        int time=Side+Math.Min(84,Inner/7),model=time+Math.Min(186,Inner/4+10);
+        int level=RightEdge-Math.Min(180,Inner/3),speed=RightEdge-60;
+        Txt("轮次",Side-1,308,time-Side,26,13,Gray);
+        Txt("用量记录时间",time,308,model-time,26,13,Gray);
+        Txt("模型",model,308,level-model,26,13,Gray);
+        Txt("推理强度",level,308,speed-level,26,13,Gray,false,1);
+        Txt("速度",speed,308,60,26,13,Gray,false,2);
+        Rule(335);
+        int y=336;
+        foreach(var interval in rows.Skip(modePage*count).Take(count)){
+            Txt(interval.Rounds,Side-1,y,time-Side,42,13,Ink,true);
+            DateTime a=interval.First.At,b=interval.Last.At;
+            string first=a.ToString("MM/dd HH:mm"),last=b.ToString("MM/dd HH:mm");
+            bool wrap=first!=last&&(a.Date!=b.Date||model-time<137);
+            string periodText=first==last||wrap?first:first+" – "+b.ToString("HH:mm");
+            Txt(periodText,time,y,model-time,wrap?22:42,13,Ink);
+            if(wrap)Txt("至 "+(a.Date==b.Date?b.ToString("HH:mm"):last),time,y+19,model-time,21,13,Gray);
+            Txt(interval.Model,model,y,level-model,42,13,Ink);
+            Txt(interval.Effort,level,y,speed-level,42,13,Ink,false,1);
+            if(interval.Fast)Block(speed+8,y+9,52,24,Tint,5);
+            Txt(interval.Speed=="未标速度"?"未记录":interval.Speed,speed+(interval.Fast?8:0),y,interval.Fast?52:60,42,
+                13,interval.Fast?Teal:Ink,true,interval.Fast?1:2);
+            y+=43;Rule(y-1);
+        }
+        if(rows.Count==0)Txt(fastOnly?"没有快速或极速用量记录":"暂无用量记录",Side,339,Inner,H-404,14,Gray,false,1);
+        if(modePage>0)Btn("上一页",Side,H-61,64,27,delegate{modePage--;},false,true);
+        Txt((modePage+1)+" / "+(modeLast+1)+"    共 "+rows.Count+" 段  ·  按最近用量排序",Side+65,H-62,Inner-130,28,13,Gray,false,1);
+        if(modePage<modeLast)Btn("下一页",RightEdge-64,H-61,64,27,delegate{modePage++;},false,true);
     }
     void Foot()
     {
@@ -619,8 +679,8 @@ internal sealed class Dashboard : Form
         Info(top,"预计周剩余","重置后先参考同账号、同套餐的历史记录，随后逐步改用本期数据。","从最新官方整数扣除后续预计消耗。小数会受其他设备和延迟记账影响。");
         Info(top+step,"每小时预测","按所选时段的平均速度推算，包含空闲时间。","剩余时长按预计剩余除以每小时消耗计算。若先重置则标注理论时长。");
         Info(top+2*step,"用量折线图","每个读数对应一段时间的 Token 用量。越高表示消耗越快。","鼠标移到线上可查看数值，移开后图表继续更新。");
-        Info(top+3*step,"按对话和按每次提问","当前速度取主对话最新设置。本轮速度取该轮最后一条主对话用量记录。","用量含子任务，独立于上方筛选。绿色为最近 60 秒用量，小字为本机累计。");
-        Info(top+4*step,"Token 的单位","1M = 1,000,000 Token，1B = 1,000M。输入包含缓存，输出包含推理。","满周估算取决于用法。选“历史对比”查看每天和各周期的差别。");
+        Info(top+3*step,"按对话和按每次提问","当前为主对话最新设置，本轮为该轮最后一条主对话用量记录。","点开可查每轮模型、推理和速度。轮次按本机有用量的提问从早到晚编号。");
+        Info(top+4*step,"API 人民币估价 · 仅供参考","按模型、速度、输入、缓存和输出折算，与订阅实际扣费无关。","采用 2026/12/28 价格和固定汇率，1 美元折合 6.7017 元。1B = 1,000M。");
         Rule(H-65);
         string note=m!=null&&m.Calibrated?"用于估算的 "+Meter.Units(m.SampleTokens)+" Token 中，缓存输入占 "+(100*m.CacheShare).ToString("F1")+"%。":"记录不足时只显示官方剩余和本机 Token 用量。";
         Txt(note,Side,H-63,Inner,30,14,Teal,true);
@@ -650,6 +710,9 @@ internal sealed class Dashboard : Form
         small=false;help=true;Shot(path+"help",488,554,1);
         help=false;
         Shot(path+"narrow",488,554,1);Shot(path+"large",840,960,1);Shot(path+"dpi",604,728,1.25f);
+        OpenDetail(groups[0]);Shot(path+"history",604,728,1);Shot(path+"historydpi",604,728,1.25f);
+        fastOnly=true;Shot(path+"fast",488,554,1);
+        selected=null;fastOnly=false;
         turns=true;sort=1;Rebuild();
         if(d!=null&&groups.Count>0)selected=groups[0].Id;
         Shot(path+"detail",488,554,1);
