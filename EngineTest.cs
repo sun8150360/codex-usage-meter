@@ -1,0 +1,92 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+public class EngineTest {
+ static int n;
+ static void Is(bool ok,string name){if(!ok){Console.WriteLine("FAILED "+name);Environment.Exit(1);}Console.WriteLine("OK "+(++n)+" "+name);}
+ static DateTime now=DateTime.Now.AddMinutes(-1);
+ static long reset=Meter.Unix(now.AddDays(5));
+ static UsageRow E(int minute,int used,long input=10000,string who="a",string tier="default"){
+    return new UsageRow { Time=now.AddMinutes(minute),Used=used,Reset=reset,FileId=who,Turn="turn",ParentId=who=="b"?"a":"",Account="me",Model="gpt-6.3-astra",Plan="pro",Input=input,Tier=tier };
+ }
+ static Meter B(List<UsageRow> rows){return Meter.Build(rows,new Dictionary<string,string>{{"a","Title"}},now,0);}
+ public static void Main(){
+    Is(!B(new List<UsageRow>()).Valid,"missing limit");
+    var row=E(-7,15,10000);
+    Is(Meter.Weight(row)==2,"base input");
+    row.Cached=10000;row.Output=100;Is(Meter.Weight(row)==.2,"cache + output no double count");
+    row.Tier="priority";Is(Meter.Weight(row)==.4,"priority weight");
+    var rows=new List<UsageRow>{E(-12,12),E(-11,13),E(-10,14),E(-9,15),E(-8,16),E(-7,17),E(-6,16,1300),E(-5,17,1700,"b"),E(-4,17,2000,"b","priority")};
+    rows[3].Reset++;rows.Last().Turn="next";
+    var a=B(rows);
+    Is(a.Valid&&a.Remaining=="83%"&&a.Calibrated&&a.Scale==2&&a.Sample.Count==4,"first partial excluded; jitter +/-1s");
+    Is(a.Anchored&&Math.Abs(a.ThisWeek.Current/a.Scale-.70)<.00001&&a.ThisWeek.Since==now.AddMinutes(-7),"rebound 17-16-17 counted once");
+    var d=new SpanData(a,30,null);var groups=Group.Build(a,false,0);
+    Is(groups.Count==1&&groups[0].Title=="Title"&&groups[0].Total==65000,"nested tasks attributed to parent");
+    Is(Math.Abs(d.Items.Sum(it=>it.Tokens)-d.Tokens)<.000001,"chart matches totals");
+    Is(Group.Build(a,true,0).Count==2,"one group per root turn");
+    Is(Meter.Units(6480000)=="6.48M"&&Meter.Units(650100)=="0.650M"&&Meter.Units(1588000000)=="1.588B","M and B formatting");
+    Is(Meter.Units(25)=="<0.001M"&&Meter.Units(0)=="0.00M","sub-thousand uses lower bound");
+    Console.WriteLine("raw = {0:R}, share = {1:R}",d.HourlyTokens,d.HourlyShare);Is(Math.Abs(d.HourlyTokens-130000)<1e-6 && Math.Abs(d.HourlyShare-13.4)<.00001,"raw and weighted hourly forecasts");
+    var veryShort=new SpanData(a,30,now.AddSeconds(-5));
+    Is(double.IsNaN(veryShort.HourlyShare)&&double.IsNaN(veryShort.HourlyTokens),"no projection at t<60s");
+    var empty=new SpanData(a,30,now.AddSeconds(-90));
+    Is(empty.HourlyTokens==0&&empty.HourlyShare==0,"zero when inactive");
+    var trail=new TrendSeries(d,now,30);
+    var later=new TrendSeries(d,now.AddSeconds(2),30);
+    Is(trail.Step==60&&trail.Values.Count>25,"per-minute series");
+    Is(trail.Values.Join(later.Values,i=>i.End,j=>j.End,(i,j)=>i.Tokens==j.Tokens).All(v=>v),"shared chart intervals stay fixed");
+    d=new SpanData(a,30,now.AddMinutes(-4.5));
+    Is(d.Items.Count==1&&d.Value==.8,"start from now filter");
+    Is(a.Display=="82.3000%"&&a.Remaining=="83%","show estimated remaining to 4 decimals and official integer");
+    Is(a.SampleTokens==40000&&a.FullTokens==1000000&&a.WeeklyTokens==65000,"project 100% of allowance from observed tokens");
+    var seq=new List<UsageRow>(rows);
+    seq.Add(E(-3,17,1));
+    var small=B(seq);
+    Is(small.Display=="82.2999%","one token moves decimal without waiting for official change");
+    Is(Meter.Build(seq,new Dictionary<string,string>(),now.AddMinutes(2),0).Display==small.Display,"no drift when idle");
+    seq.Add(E(-2,18,3000));
+    Is(B(seq).Display=="82.0000%","integer change re-anchors decimal estimate");
+    seq.Add(E(-1,100,0));Is(B(seq).Display=="0.0000%","exhaustion bound");
+    var standard=E(-2,17,11000,"a");var fast=E(-1,17,6000,"a","priority");fast.Turn="fast";
+    var before=E(-22,15,1000,"a");before.Reset-=604800;before.Time=before.Time.AddDays(-7);
+    var alt=B(new List<UsageRow>{before,standard,fast});
+    var slice=Group.Build(alt,true,2);
+    Is(slice[0].Total==12000&&slice[1].Total==6000,"sort on raw tokens, not weights");
+    Is(slice[0].Total==12000&&alt.WeeklyTokens==17000,"account-scoped historical totals");
+    Is(new SpanData(alt,-1,null).Tokens==18000,"all conversations includes previous cycle");
+    var span=new SpanData(a,30,null);
+    Is(Math.Abs(span.HoursLeft-a.Estimate/span.HourlyShare)<1e-6,"remaining hours from estimated remainder");
+    Is(Double.IsNaN(veryShort.HoursLeft)&&Double.IsNaN(empty.HoursLeft),"no infinite or invented time when idle");
+    var liveRows=new List<UsageRow>(rows);
+    var t1=E(0,17,123,"a");t1.Time=now.AddSeconds(-59);liveRows.Add(t1);
+    var t2=E(0,17,200,"b");t2.Time=now.AddSeconds(-30);liveRows.Add(t2);
+    var t3=E(-1,17,9000,"c");liveRows.Add(t3);
+    var active=B(liveRows);
+    var table=Group.Build(active,false,1);
+    Is(table.Count==2&&table[0].Recent==323&&table[0].Total==65323,"last 60 seconds include children");
+    Is(table[1].Recent==0&&table[1].Total==9000,"boundary at exactly 60s expires but total remains");
+    Is(Group.Build(active,true,0).Count==3,"independent turn totals");
+    var advanced=Meter.Build(liveRows,new Dictionary<string,string>(),now.AddSeconds(61),0);
+    Is(Group.Build(advanced,false,0).All(entry=>entry.Recent==0),"idle speed returns to zero");
+    var slow=new SpanData(active,0,null);
+    Is(slow.ResetsFirst,"warn when reset precedes exhaustion");
+    var unknown=E(-3,17);unknown.Model="future";rows.Add(unknown);
+    var report=B(rows);Is(report.Unknown==1&&!report.Anchored&&new SpanData(report,30,null).Mixed,"unsupported weights fall back to token display");
+    rows.Remove(unknown);
+    var x=E(-3,18,250000);
+    rows.Add(x);a=B(rows);Is(a.Scale==2&&a.Sample.Count==4,"outlier removed");
+    var other=E(-2,78);other.Account="you";rows.Insert(0,other);
+    a=B(rows);Is(a.Events.Count==1&&!a.Calibrated&&a.Remaining=="22%","account isolation");
+    rows.Remove(other);
+    var fresh=E(-1,1);fresh.Reset=Meter.Unix(now.AddDays(7).AddMinutes(-2));
+    foreach(var z in rows)z.Reset=fresh.Reset-604800;
+    Is(!B(rows).Valid,"expired official rate hidden");
+    rows.Add(fresh);a=B(rows);
+    Is(a.Valid&&a.Remaining=="99%"&&a.Events.Count==1&&a.Prior&&a.Calibrated&&a.Anchored,"week rollover and previous week reference");
+    fresh.Plan="other";a=B(rows);
+    Is(!a.Calibrated&&!a.Prior,"plan isolation");
+    fresh.Used=1.5;Is(B(rows).Remaining=="98.5%","official fractional value preserved if available");
+    Console.WriteLine("TOTAL "+n);
+ }
+}

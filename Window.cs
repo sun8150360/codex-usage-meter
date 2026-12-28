@@ -1,0 +1,671 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.IO;
+using System.Drawing;
+using System.Drawing.Text;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+using System.Threading.Tasks;
+using System.Globalization;
+using System.Reflection;
+
+[assembly: AssemblyTitle("Codex 周额度")]
+[assembly: AssemblyDescription("本机用量与分任务估算")]
+[assembly: AssemblyVersion("6.0.0.0")]
+
+internal sealed class Dashboard : Form
+{
+    const int BaseWidth=604,BaseHeight=728,CompactW=408,CompactH=188;
+    int W=BaseWidth,H=BaseHeight,PageSize=4,taskY=438,rowH=48;
+    float dpi=1;
+    Size largeSize,miniSize;
+    bool wasMax,changing;
+    TrendSeries chart,paused;
+    const int Side=22;
+    int RightEdge {get{return W-Side;}}
+    int Inner {get{return W-2*Side;}}
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern uint GetDpiForWindow(IntPtr hwnd);
+    static readonly Color Ink=Color.FromArgb(22,30,31), Gray=Color.FromArgb(74,84,86),
+        Teal=Color.FromArgb(0,109,96), Muted=Color.FromArgb(215,223,222),
+        Tint=Color.FromArgb(231,245,241), Light=Color.FromArgb(244,246,246), Warn=Color.FromArgb(154,79,13);
+    readonly UsageReader reader;
+    readonly Timer timer=new Timer{Interval=1500};
+    bool busy,small,help,turns,compare;
+    int sort;
+    List<Group> groups=new List<Group>();
+    int comparePage;
+    int period=30,page;
+    DateTime? marked;
+    string selected=null, failure=null;
+    Meter m;
+    SpanData d;
+    float factor=1;
+    Graphics g;
+    PointF mouse=new PointF(-2,-2);
+    class Hit { internal RectangleF Box;internal Action Go; }
+    readonly List<Hit> hits=new List<Hit>();
+    readonly Dictionary<string,Font> fonts = new Dictionary<string,Font>();
+    Font F(int size,bool bold,bool latin)
+    {
+        string k=size.ToString()+(bold?"B":"R")+(latin?"A":"C");
+        Font f;
+        if(!fonts.TryGetValue(k,out f)){
+            f=new Font(latin?"Segoe UI":"Microsoft YaHei UI",size,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);
+            fonts[k]=f;
+        }
+        return f;
+    }
+    const double TextScale=0.89;
+    int FontPx(int size){return Math.Max(1,(int)Math.Round(size*TextScale*factor));}
+    int Px(float logical){return (int)Math.Round(logical*factor);}
+    void Txt(string s,float x,float y,float w,float h,int sz,Color color,bool b=false,int align=0,bool latin=false)
+    {
+        if(String.IsNullOrEmpty(s)||w<=1||h<=1)return;
+        var state=g.Save();
+        try{
+            g.ResetTransform();
+            var area=Rectangle.FromLTRB(Px(x),Px(y),Px(x+w),Px(y+h));
+            using(var brush=new SolidBrush(color))
+            using(var f=new StringFormat(StringFormatFlags.NoWrap)){
+                f.Trimming=StringTrimming.EllipsisCharacter;
+                f.Alignment=align==1?StringAlignment.Center:align==2?StringAlignment.Far:StringAlignment.Near;
+                f.LineAlignment=StringAlignment.Center;
+                int fontSize=FontPx(sz);
+                var font=F(fontSize,b,latin);
+                g.DrawString(s,font,brush,area,f);
+            }
+        }finally{g.Restore(state);}
+    }
+    void Block(float x,float y,float w,float h,Color c,float r=0)
+    {
+        if(w<=0||h<=0)return;
+        using(var br=new SolidBrush(c)){
+            r=Math.Min(r,Math.Min(w,h)/2);
+            if(r<1){g.FillRectangle(br,x,y,w,h);return;}
+            using(var path=new GraphicsPath()){
+                float a=2*r;
+                path.AddArc(x,y,a,a,180,90);path.AddArc(x+w-a,y,a,a,270,90);
+                path.AddArc(x+w-a,y+h-a,a,a,0,90);path.AddArc(x,y+h-a,a,a,90,90);
+                path.CloseFigure();g.FillPath(br,path);
+            }
+        }
+    }
+    void Line(float x,float y,float x2,float y2,Color c,float width=1)
+    {using(var p=new Pen(c,width))g.DrawLine(p,x,y,x2,y2);}
+    void Rule(float y){Line(Side,y,RightEdge,y,Muted);}
+    bool Hot(float x,float y,float w,float h,Action action)
+    {
+        var b=new RectangleF(x,y,w,h);hits.Add(new Hit{Box=b,Go=action});return b.Contains(mouse);
+    }
+    void Btn(string s,int x,int y,int w,int h,Action a,bool active=false,bool plain=false)
+    {
+        bool hot=Hot(x,y,w,h,a);
+        if(active||hot||!plain)Block(x,y,w,h,active?Ink:hot?Tint:Light,6);
+        Txt(s,x,y-1,w,h,14,active?Color.White:hot?Teal:Ink,active,1);
+    }
+    void Logo(int x,int y)
+    {
+        for(int j=0;j<3;j++)Block(x+j*7,y+18-(8+j*5),4,8+j*5,Teal,1.5f);
+    }
+
+    internal Dashboard(string home,bool testing)
+    {
+        reader=new UsageReader(home);
+        AutoScaleMode=AutoScaleMode.None;
+        Text="Codex 周额度";
+        Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        BackColor=Color.White;
+        DoubleBuffered=true;
+        ResizeRedraw=true;
+        FormBorderStyle=FormBorderStyle.Sizable;
+        MaximizeBox=true;StartPosition=FormStartPosition.Manual;
+        KeyPreview=true;
+        if(!testing){
+            try{dpi=Math.Max(1,GetDpiForWindow(Handle)/96f);}
+            catch(EntryPointNotFoundException){using(var gg=CreateGraphics())dpi=gg.DpiX/96f;}
+            FitWindow(true);
+            Shown+=delegate{Fetch();timer.Start();};
+            timer.Tick+=delegate{Fetch();};
+        }
+    }
+    void SetMinimum(Rectangle area)
+    {
+        int w=small?376:488,h=small?168:554;
+        var frame=Size-ClientSize;
+        MinimumSize=new Size(Math.Min(area.Width,(int)Math.Ceiling(w*dpi)+frame.Width),
+                             Math.Min(area.Height,(int)Math.Ceiling(h*dpi)+frame.Height));
+    }
+    void FitWindow(bool initial)
+    {
+        var prev=Bounds;
+        Rectangle area=Screen.FromControl(this).WorkingArea;
+        SetMinimum(area);
+        Size saved=small?miniSize:largeSize;
+        Size frame=Size-ClientSize;
+        int w=saved.IsEmpty?(int)Math.Round((small?CompactW:BaseWidth)*dpi):saved.Width;
+        int h=saved.IsEmpty?(int)Math.Round((small?CompactH:BaseHeight)*dpi):saved.Height;
+        ClientSize=new Size(Math.Max(1,Math.Min(area.Width-frame.Width,w)),Math.Max(1,Math.Min(area.Height-frame.Height,h)));
+        int x=initial?area.Right-Width-28:prev.Right-Width;
+        int y=initial?area.Y+(area.Height-Height)/2:prev.Y;
+        Location=new Point(Math.Max(area.X,Math.Min(x,area.Right-Width)),Math.Max(area.Y,Math.Min(y,area.Bottom-Height)));
+        Arrange(ClientSize,dpi);
+        Invalidate();
+    }
+    void Arrange(Size size,float device)
+    {
+        if(size.Width<1||size.Height<1)return;
+        float fit=Math.Min(size.Width/(small?376f:488f),size.Height/(small?168f:554f));
+        double ratio=Math.Min(size.Width/(device*(small?CompactW:BaseWidth)),size.Height/(device*(small?CompactH:BaseHeight)));
+        float zoom=(float)Math.Min(small?2:1.55,1+Math.Max(0,ratio-1)*.62);
+        factor=Math.Max(.25f,Math.Min(device*zoom,fit));
+        W=(int)Math.Round(size.Width/factor);H=(int)Math.Round(size.Height/factor);
+        if(!small){
+            taskY=Math.Min(H-160,Math.Max(390,438+(int)((H-BaseHeight)*.36)));
+            int room=H-taskY-98;
+            PageSize=Math.Max(1,room/46);
+            rowH=Math.Min(56,room/PageSize);
+            ClampPage();
+        }
+    }
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if(changing||WindowState==FormWindowState.Minimized||dpi<=0)return;
+        paused=null;
+        Arrange(ClientSize,dpi);
+    }
+    protected override void WndProc(ref Message msg)
+    {
+        if(msg.Msg==0x02E0&&msg.LParam!=IntPtr.Zero&&dpi>0){
+            float newDpi=(msg.WParam.ToInt32()&65535)/96f;
+            if(newDpi>0){
+                float ratio=newDpi/dpi;
+                dpi=newDpi;
+                var rc=(WinRect)System.Runtime.InteropServices.Marshal.PtrToStructure(msg.LParam,typeof(WinRect));
+                var rect=Rectangle.FromLTRB(rc.Left,rc.Top,rc.Right,rc.Bottom);
+                largeSize=Size.Round(new SizeF(largeSize.Width*ratio,largeSize.Height*ratio));
+                miniSize=Size.Round(new SizeF(miniSize.Width*ratio,miniSize.Height*ratio));
+                SetMinimum(Screen.FromRectangle(rect).WorkingArea);
+                Bounds=rect;
+                Arrange(ClientSize,dpi);Invalidate();
+                msg.Result=IntPtr.Zero;return;
+            }
+        }
+        base.WndProc(ref msg);
+    }
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    struct WinRect{public int Left,Top,Right,Bottom;}
+    void Toggle()
+    {
+        changing=true;
+        bool maxed=WindowState==FormWindowState.Maximized;
+        if(maxed)WindowState=FormWindowState.Normal;
+        if(!small){wasMax=maxed;largeSize=ClientSize;}else miniSize=ClientSize;
+        small=!small;help=false;compare=false;paused=null;
+        FitWindow(false);changing=false;
+        if(!small&&wasMax)WindowState=FormWindowState.Maximized;
+        Invalidate();
+    }
+    void Pin(){TopMost=!TopMost;Invalidate();}
+    void Window(int min){marked=null;period=min;paused=null;Rebuild();}
+    void StartMark(){marked=DateTime.Now;paused=null;Rebuild();Fetch();}
+    void ClampPage(){if(d!=null)page=Math.Min(page,Math.Max(0,(groups.Count-1)/PageSize));}
+    void Rebuild()
+    {
+        if(m!=null && m.Valid){
+            d=new SpanData(m,period,marked);
+            groups=Group.Build(m,turns,sort);
+            chart=new TrendSeries(d,m.Now,marked.HasValue?0:period);
+            ClampPage();
+            if(selected!=null&&!groups.Any(x=>x.Id==selected))selected=null;
+        }else{d=null;chart=null;paused=null;}
+        Invalidate();
+    }
+    async void Fetch()
+    {
+        if(busy||IsDisposed)return;
+        busy=true;
+        try{
+            var data=await Task.Run(delegate{
+                var rows=reader.Scan();
+                return Meter.Build(rows,reader.Titles,DateTime.Now,reader.Errors);
+            });
+            if(IsDisposed)return;
+            if(m!=null && m.Valid && (Math.Abs((m.Reset-data.Reset).TotalSeconds)>90||m.Account!=data.Account||m.Plan!=data.Plan)){
+                marked=null;selected=null;page=0;paused=null;
+            }
+            m=data;failure=null;
+            Text=(m.Valid?(m.Anchored?"约 ":"")+m.Display+"  ·  ":"")+"Codex 周额度";
+            Rebuild();
+        }catch(Exception e){failure=e.GetType().Name; Invalidate();}
+        finally{busy=false;}
+    }
+    protected override void Dispose(bool disposing)
+    {
+        if(disposing){timer.Dispose();foreach(var f in fonts.Values)f.Dispose();}
+        base.Dispose(disposing);
+    }
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        mouse=new PointF(e.X/factor,e.Y/factor);
+        if(!small&&!help&&!compare&&selected==null&&InPlot())paused=paused??chart;else paused=null;
+        Cursor=hits.Any(z=>z.Box.Contains(mouse))?Cursors.Hand:Cursors.Default;
+        Invalidate();
+    }
+    protected override void OnMouseLeave(EventArgs e)
+    {base.OnMouseLeave(e);mouse=new PointF(-2,-2);paused=null;Invalidate();}
+    protected override void OnMouseClick(MouseEventArgs e)
+    {
+        base.OnMouseClick(e);if(e.Button!=MouseButtons.Left)return;
+        var item=hits.LastOrDefault(z=>z.Box.Contains(e.X/factor,e.Y/factor));
+        if(item!=null){item.Go();Invalidate();}
+    }
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if(compare&&m!=null){comparePage=Math.Max(0,Math.Min(comparePage-Math.Sign(e.Delta),LastHistoryPage()));Invalidate();return;}
+        if(!small&&!help&&!compare&&selected==null&&d!=null){page=Math.Max(0,Math.Min(page-Math.Sign(e.Delta),(groups.Count-1)/PageSize));Invalidate();}
+    }
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if(e.KeyCode==Keys.Escape){if(help)help=false;else if(compare)compare=false;else if(small)Toggle();else selected=null;}
+        if(e.KeyCode==Keys.F5)Fetch();
+        if(e.KeyCode==Keys.F1){if(small)Toggle();compare=false;help=!help;}
+        if(e.KeyCode==Keys.M)Toggle();
+        if(e.KeyCode==Keys.P)Pin();
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e){base.OnPaint(e);PaintPanel(e.Graphics);}
+    void PaintPanel(Graphics gr)
+    {
+        g=gr;hits.Clear();
+        g.Clear(Color.White);g.ScaleTransform(factor,factor);
+        g.SmoothingMode=SmoothingMode.AntiAlias;
+        g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
+        g.TextContrast=3;
+        if(small){Mini();return;}
+        Logo(Side+1,17);Txt("Codex 周额度",Side+28,8,150,36,19,Ink,true);
+        if(m!=null && m.Snapshot!=DateTime.MinValue)
+            Txt(W<515?m.Snapshot.ToString("HH:mm"):(W>=566?"记录于 ":"")+Stamp(m.Snapshot),Side+148,11,W-436,31,13,(DateTime.Now-m.Snapshot).TotalMinutes>=10?Warn:Gray);
+        Btn(compare?"返回":"历史对比",RightEdge-242,11,72,30,delegate{compare=!compare;help=false;comparePage=0;paused=null;},compare);
+        Btn(help?"返回":"说明",RightEdge-166,11,50,30,delegate{help=!help;compare=false;paused=null;},help,true);
+        Btn(TopMost?"已置顶":"置顶",RightEdge-111,11,57,30,Pin,TopMost);
+        Btn("小窗",RightEdge-49,11,49,30,Toggle);
+        Rule(52);
+        if(help){Explain();return;}
+        if(compare&&m!=null&&m.Active!=null){ComparePage();return;}
+        if(failure!=null||m==null||d==null){Empty();return;}
+        Summary();RangeMenu();Metrics();
+        if(selected==null){Trend();Tasks();}
+        else Detail(groups.First(z=>z.Id==selected));
+        Foot();
+    }
+    string Stamp(DateTime t){return t.ToString(t.Date==m.Now.Date?"HH:mm:ss":"MM/dd HH:mm");}
+    void Empty()
+    {
+        int y=small?53:H/2-54;
+        string msg=failure!=null?"暂时无法读取记录":m==null?"正在读取本机用量…":m.Used>=0?"上一周期已结束":"还没有本机周额度记录";
+        string text=failure!=null?"将自动重试  ·  "+failure:m==null?"首次打开需要几秒钟":"Codex 写入新记录后会自动更新";
+        Txt(msg,8,y,W-16,32,small?15:19,Ink,true,1);
+        Txt(text,6,y+33,W-12,26,13,Gray,false,1);
+        if(!small && m!=null)Btn("重新读取",W/2-44,y+90,88,31,Fetch);
+    }
+    string Full(){return m.FullTokens>0?"约 "+Meter.Units(m.FullTokens)+" Token":"正在积累记录";}
+    void Summary()
+    {
+        int half=W/2;
+        bool narrow=W<541;
+        Txt(m.Anchored?"预计周剩余":"官方周剩余",Side-1,59,half-Side-8,26,15,Gray,true);
+        int sz=Math.Min(46,(int)((half-Side-3)/(m.Display.Length>=9?5.4:4.9)));
+        Txt(m.Display,Side-6,77,half-Side+2,58,sz,Teal,true,0,true);
+        string reset=m.Reset.ToString(narrow?"M/d HH:mm":"M 月 d 日 HH:mm")+" 重置";
+        Txt((m.Anchored?"官方 "+m.Remaining+"   ·   ":"")+reset,Side-1,130,half-Side-3,26,13,Gray);
+        Line(half,67,half,148,Muted);
+        int x=half+(narrow?15:23),ww=RightEdge-x+2;
+        Txt(m.Prior?"满周预计可用 · 参考历史":"100% 周额度预计可用",x,59,ww,26,15,Gray,true);
+        Txt(Full(),x-1,81,ww+3,48,narrow?21:25,Ink,true);
+        Txt("本周已用 "+Meter.Units(m.WeeklyTokens)+" Token",x,130,ww,26,13,Gray);
+        Rule(163);
+    }
+    void RangeMenu()
+    {
+        int idx=Side;
+        string[] labels={"5 分钟","30 分钟","1 小时","本周","全部"};
+        int[] ranges={5,30,60,0,-1};
+        int[] widths={67,77,67,55,55};
+        for(int j=0;j<labels.Length;j++){
+            int n=ranges[j],width=widths[j]+(W<528?-4:Math.Min(24,(W-528)/12));
+            Btn(labels[j],idx,175,width,31,delegate{Window(n);},!marked.HasValue&&period==n);
+            idx+=width+5;
+        }
+        Btn(marked.HasValue?"重新计量":"从现在计量",RightEdge-101,175,101,31,StartMark,marked.HasValue);
+    }
+    string RangeName(){return marked.HasValue?"计量期间":period<0?"全部":period==0?"本周":period==60?"近 1 小时":"近 "+period+" 分钟";}
+    string Rate(){return Double.IsNaN(d.TokensPerMinute)?"不足 1 分钟":Meter.Units(d.TokensPerMinute)+" Token/分";}
+    string Hour(){return Double.IsNaN(d.HourlyTokens)?"—":Meter.Units(d.HourlyTokens);}
+    string Share(){
+        if(Double.IsNaN(d.HourlyShare))return "—";
+        if(d.HourlyShare>0&&d.HourlyShare<.01)return "<0.01%";
+        return d.HourlyShare.ToString("F2")+"%";
+    }
+    string Pace()
+    {
+        if(Double.IsNaN(d.HourlyShare)||d.HourlyShare<=0)return "";
+        double minutes=60/d.HourlyShare;
+        string duration=minutes>=1440?(minutes/1440).ToString("0.#")+" 天":
+            minutes>=60?(minutes/60).ToString("0.#")+" 小时":
+            minutes<1?Math.Max(1,Math.Round(minutes*60))+" 秒":minutes.ToString("0.#")+" 分钟";
+        return "约 "+duration+" 用掉 1%";
+    }
+    string TimeLeft()
+    {
+        if(d.HoursLeft==0)return "已用完";
+        if(Double.IsNaN(d.HoursLeft))return d.HourlyShare==0?"暂无消耗":"—";
+        if(d.HoursLeft<1d/60)return "<1 分钟";
+        if(d.HoursLeft<1)return Math.Floor(d.HoursLeft*60)+" 分钟";
+        if(d.HoursLeft>9999)return ">9999 小时";
+        return d.HoursLeft.ToString("F1")+" 小时";
+    }
+    void Metrics()
+    {
+        int col=Inner/4;
+        string[] a={RangeName()+"用量",d.AllTime?"平均每小时用量":"预计每小时用量","周额度消耗/时",d.ResetsFirst?"理论值·先重置":"预计还能用"};
+        string[] v={Meter.Units(d.Tokens),Hour(),Share(),TimeLeft()};
+        for(int j=0;j<4;j++){
+            int x=Side+col*j;
+            if(j>0)Line(x,223,x,267,Muted);
+            int left=x+(j>0?Math.Min(16,col/12):0);
+            int avail=x+col-left;
+            Txt(a[j],left-1,214,avail,25,avail<110?13:14,Gray);
+            int size=avail<127?19:22;
+            Txt(v[j],left-2,235,avail,37,j==3?size-1:size,j>=2?Teal:Ink,true,0,j!=3);
+        }
+    }
+    int PlotTop{get{return 309;}}
+    int PlotBottom{get{return taskY-45;}}
+    int PlotLeft{get{return Side+67;}}
+    bool InPlot(){return mouse.X>=PlotLeft-3&&mouse.X<=RightEdge+3&&mouse.Y>=PlotTop-3&&mouse.Y<=PlotBottom+2;}
+    void Trend()
+    {
+        var series=paused??chart;
+        var vals=series.Values;
+        int n=vals.Count;
+        int x=PlotLeft,right=RightEdge-2,y=PlotTop,baseY=PlotBottom;
+        float wide=right-x,high=baseY-y;
+        if(n==0||high<10){
+            Txt("正在积累趋势数据",Side,286,Inner,taskY-293,14,Gray,false,1);
+            Rule(taskY-1);return;
+        }
+        double range=Math.Max(1,(vals[n-1].End-vals[0].End).TotalSeconds);
+        var pts=vals.Select(v=>new PointF(n==1?right:x+(float)((v.End-vals[0].End).TotalSeconds/range*wide),
+                             baseY-(float)(v.Tokens/series.Ceiling*high))).ToArray();
+        int hover=-1;
+        if(InPlot()){
+            hover=0;
+            for(int j=1;j<n;j++)if(Math.Abs(pts[j].X-mouse.X)<Math.Abs(pts[hover].X-mouse.X))hover=j;
+        }
+        string info="每 "+series.Interval+" 用量";
+        if(hover>=0){
+            var item=vals[hover];
+            info=series.Stamp(item.End.AddSeconds(-series.Step))+" – "+series.Stamp(item.End)+"    "+Meter.Units(item.Tokens)+" Token";
+        }
+        Txt(info,Side-1,275,Inner-160,26,14,hover>=0?Teal:Gray,hover>=0);
+        Txt(Rate(),RightEdge-166,275,168,26,14,Ink,true,2);
+        int divs=high>=80?2:1;
+        for(int j=0;j<=divs;j++){
+            float yy=baseY-high*j/divs;
+            Line(x,yy,right,yy,Muted);
+            Txt(j==0?"0":Meter.Units(series.Ceiling*j/divs),Side-6,yy-10,68,20,13,Gray,false,2,true);
+        }
+        if(n>1){
+            var poly=pts.Concat(new[]{new PointF(right,baseY),new PointF(pts[0].X,baseY)}).ToArray();
+            using(var br=new LinearGradientBrush(new RectangleF(x,y,wide,high),Color.FromArgb(37,Teal),Color.FromArgb(3,Teal),90f))g.FillPolygon(br,poly);
+            using(var pen=new Pen(Teal,2.15f)){pen.LineJoin=LineJoin.Round;pen.StartCap=LineCap.Round;pen.EndCap=LineCap.Round;g.DrawLines(pen,pts);}
+        }
+        if(hover>=0)Line(pts[hover].X,y,pts[hover].X,baseY,Gray);
+        var current=pts[hover>=0?hover:n-1];
+        using(var b=new SolidBrush(Teal)){
+            g.FillEllipse(Brushes.White,current.X-5,current.Y-5,10,10);
+            g.FillEllipse(b,current.X-3.6f,current.Y-3.6f,7.2f,7.2f);
+        }
+        string first=series.Stamp(vals[0].End),last=series.Stamp(vals[n-1].End);
+        Txt(n==1?"":first,x-19,baseY+6,112,25,13,Gray);
+        Txt(last,RightEdge-110,baseY+6,112,25,13,Gray,false,2);
+        Txt(Pace(),x+90,baseY+6,Math.Max(1,right-x-194),25,13,Teal,true,1);
+        Rule(taskY-1);
+    }
+    void Tasks()
+    {
+        int bar=taskY+9;
+        Btn("按对话",Side,bar,71,30,delegate{turns=false;page=0;Rebuild();},!turns);
+        Btn("按每次提问",Side+76,bar,98,30,delegate{turns=true;page=0;Rebuild();},turns);
+        Txt("近 60 秒   ·   共 "+groups.Count+" 项",Side+180,bar,Inner-295,30,13,Gray);
+        Btn(new[]{"按时间 ↓","按分钟用量 ↓","按累计 ↓"}[sort],RightEdge-116,bar,116,30,delegate{sort=(sort+1)%3;page=0;Rebuild();},false,true);
+        var rows=groups.Skip(page*PageSize).Take(PageSize).ToArray();
+        if(rows.Length==0)Txt("暂无本机用量记录",Side,taskY+46,Inner,H-taskY-111,15,Gray,false,1);
+        for(int j=0;j<rows.Length;j++){
+            Group row=rows[j];int y=taskY+45+j*rowH;
+            if(Hot(Side-5,y,Inner+10,rowH,delegate{selected=row.Id;}))Block(Side-5,y,Inner+10,rowH,Light,6);
+            int textY=y+(rowH-45)/2;
+            Txt(row.Title,Side-1,textY,Inner-178,24,15,Ink,true);
+            var modes=row.Items.Select(z=>Meter.Mode(z.Row)).Distinct().ToArray();
+            string format=row.First.Date!=row.Last.Date?"MM/dd HH:mm":"HH:mm:ss";
+            string sub=(row.First.Date==row.Last.Date&&row.First.Date!=m.Now.Date?row.First.ToString("M/d "):"")+row.First.ToString(format)+" – "+row.Last.ToString(format)+"    "+(modes.Length==1?modes[0]:"多种速度");
+            Txt(sub,Side-1,textY+21,Inner-170,22,13,Gray);
+            Txt(Meter.Units(row.Recent)+" Token/分",RightEdge-183,textY,170,24,16,Teal,true,2);
+            Txt((turns?"本次累计 ":"对话累计 ")+Meter.Units(row.Total),RightEdge-188,textY+21,174,22,13,Ink,false,2);
+            Txt("›",RightEdge-11,textY+5,13,30,18,Gray,false,2);
+        }
+        if(page>0)Btn("上一页",Side-4,H-56,66,25,delegate{page--;},false,true);
+        Txt(groups.Count>0?(page+1)+" / "+((groups.Count+PageSize-1)/PageSize)+"     绿色为每分钟用量，选择一项查看明细":"",88,H-56,W-176,25,13,Gray,false,1);
+        if((page+1)*PageSize<groups.Count)Btn("下一页",RightEdge-63,H-56,66,25,delegate{page++;},false,true);
+    }
+    void Detail(Group row)
+    {
+        int top=284;
+        int step=Math.Min(66,(H-top-118)/4);
+        Rule(top-6);
+        Btn("‹ 返回",Side,top+6,65,30,delegate{selected=null;});
+        Txt(row.Title,Side+76,top+6,Inner-76,30,16,Ink,true);
+        Txt(Stamp(row.First)+" – "+Stamp(row.Last)+"    共 "+row.Items.Count+" 条用量记录",Side-1,top+39,Inner,25,14,Gray);
+        long input=row.Items.Sum(z=>z.Row.Input),cache=row.Items.Sum(z=>z.Row.Cached),output=row.Items.Sum(z=>z.Row.Output);
+        int x=Side;
+        foreach(var pair in new[]{Tuple.Create("未缓存输入",input-cache),Tuple.Create("缓存输入",cache),Tuple.Create("输出（含推理）",output)}){
+            Txt(pair.Item1,x,top+68,Inner/3,23,14,Gray);
+            Txt(Meter.Units(pair.Item2),x,top+90,Inner/3,32,21,Ink,true,0,true);x+=Inner/3;
+        }
+        string models=String.Join("  /  ",row.Items.Select(z=>(z.Row.Model??"?").Replace("gpt-","")+" "+Meter.Mode(z.Row)).Distinct());
+        int pos=top+124;
+        Txt("模型与速度",Side,pos,122,25,14,Gray);
+        Txt(models,Side+115,pos,Inner-115,25,14,Ink,false,2);
+        Txt("最近 60 秒",Side,pos+step,195,25,14,Gray);
+        Txt(Meter.Units(row.Recent)+" Token",W/2,pos+step,W/2-Side,25,17,Teal,true,2,true);
+        Txt(turns?"本次提问累计":"对话累计",Side,pos+step*2,190,25,14,Gray);
+        Txt(Meter.Units(row.Total)+" Token",W/2,pos+step*2,W/2-Side,25,17,Ink,true,2,true);
+        if(H>626)Txt("占本机全部用量",Side,pos+step*3,203,25,14,Gray);
+        if(H>626)Txt((100d*row.Total/m.All.Sum(e=>e.Tokens)).ToString("F2")+"%",W/2,pos+step*3,W/2-Side,25,17,Ink,true,2,true);
+    }
+    void Foot()
+    {
+        Rule(H-29);
+        string s=m.Errors>0?"部分记录读取失败，本机统计可能偏低":!m.Calibrated?"历史记录不足，暂时只显示官方剩余和 Token 用量":
+            m.ThisWeek.Mixed?"包含未识别的模型，暂时只显示官方剩余和 Token 用量":
+            d.AllTime?"全部记录跨越多个周期，暂不推算每小时周额度占比":
+            m.Basis+"   ·   "+DayLine();
+        Txt(s,9,H-28,W-18,26,13,m.Errors>0||m.ThisWeek.Mixed?Warn:Gray,false,1);
+    }
+    void Mini()
+    {
+        Logo(17,14);Txt(m!=null&&m.Anchored?"预计周剩余":"官方周剩余",44,7,W-284,29,14,Ink,true);
+        Btn(marked.HasValue?"回到 30 分钟":"从现在计量",W-232,8,103,28,delegate{if(marked.HasValue)Window(30);else StartMark();},marked.HasValue);
+        Btn(TopMost?"已置顶":"置顶",W-124,8,57,28,Pin,TopMost);
+        Btn("展开",W-62,8,48,28,Toggle);
+        if(failure!=null||m==null||d==null){Empty();return;}
+        int cut=85+Math.Max(0,(H-168)/3);
+        Txt(m.Display,11,35,W/2+22,cut-36,Math.Min(36,(W/2+12)/6),Teal,true,0,true);
+        Txt("官方 "+m.Remaining,W/2+12,cut-49,W/2-26,23,14,Ink,true,2);
+        Txt(m.FullTokens>0?(m.Prior?"参考历史 ":"满周")+Full():"满周用量待估算",W/2+10,cut-27,W/2-24,22,13,Gray,false,2);
+        Line(17,cut,W-17,cut,Muted);
+        int a=cut+3+(H-cut-83)/5,b=cut+(H-cut)/2-13,c=H-29;
+        Txt(RangeName()+"   "+Meter.Units(d.Tokens)+" Token",14,a,W/2+24,24,14,Ink,true);
+        Txt(Rate(),W/2+18,a,W/2-32,24,14,Ink,true,2);
+        Txt("预计每小时 "+Hour()+" Token",14,b,W/2+35,24,14,Teal,true);
+        Txt("用掉周额度 "+Share(),W/2+29,b,W/2-43,24,14,Teal,true,2);
+        Txt(m.Errors>0?"记录不全":(d.ResetsFirst?"先重置 · 理论 ":"预计还能用 ")+TimeLeft(),14,c,W/2+8,22,13,m.Errors>0?Warn:Teal,true);
+        Txt(Stamp(m.Snapshot)+" 记录",W/2,c,W/2-14,22,13,Gray,false,2);
+    }
+    string DayLine()
+    {
+        if(m.Hours<1d/60||m.Errors>0)return "同一时段的用量可在历史对比中查看";
+        double a=m.Today.Rate(m.Hours,m.Scale),b=m.Yesterday.Rate(m.Hours,m.Scale);
+        if(Double.IsNaN(a)||Double.IsNaN(b)||b<=0)return "昨日同期记录不足，暂不比较速度";
+        double ratio=a/b;
+        if(ratio>=.995&&ratio<=1.005)return "今天的周额度消耗速度与昨天同期接近";
+        return (ratio>1?"今天消耗更快":"今天消耗更慢")+"   今天 "+Speed(a)+"  ·  昨天同期 "+Speed(b);
+    }
+    string Speed(double v)
+    {
+        if(Double.IsNaN(v))return "—";
+        return v>0&&v<.01?"<0.01%/时":v.ToString("F2")+"%/时";
+    }
+    int HistoryPageSize(){return Math.Max(2,(H-363)/53);}
+    int LastHistoryPage(){return m==null?0:Math.Max(0,(m.Cycles.Count-1)/HistoryPageSize());}
+    void ComparePage()
+    {
+        int w=Inner, x=Side, right=RightEdge;
+        int y=60;
+        Txt("今日与昨日",x-1,y,w/2,29,18,Ink,true);
+        Txt("同一时段   00:00 – "+m.Now.ToString("HH:mm"),x+w/2,y,w-w/2,29,14,Gray,false,2);
+        int col1=w*22/100,col2=w*24/100,col3=w*27/100,col4=w-col1-col2-col3;
+        int x2=x+col1,x3=x2+col2,x4=x3+col3;
+        Txt("日期",x-1,y+33,col1,22,14,Gray);
+        Txt("Token 总量",x2,y+33,col2,22,14,Gray,false,2);
+        Txt("Token / 小时",x3,y+33,col3,22,14,Gray,false,2);
+        Txt("周额度 / 小时",x4,y+33,col4,22,14,Gray,false,2);
+        for(int j=0;j<2;j++){
+            Daily day=j==0?m.Today:m.Yesterday;
+            int ry=y+58+31*j;
+            Color c=j==0?Teal:Ink;
+            Txt((j==0?"今天  ":"昨天  ")+m.Now.AddDays(-j).ToString("M/d"),x-1,ry,col1+2,27,14,c,true);
+            Txt(day.Count>0?Meter.Units(day.Tokens):"无记录",x2,ry,col2,27,16,c,true,2);
+            Txt(Meter.Units(day.Average(m.Hours)),x3,ry,col3,27,16,c,true,2,true);
+            Txt(Speed(day.Rate(m.Hours,m.Scale)).Replace("/时",""),x4,ry,col4,27,16,c,true,2,true);
+        }
+        string trend=DayLine().Split(new[]{"   "},StringSplitOptions.None)[0];
+        Txt(trend,x-1,y+121,w,24,14,Teal,true);
+        string dateNote=m.Start.Date==m.Now.Date&&m.Start>m.Now.Date.AddMinutes(1)&&m.Today.Tokens>m.WeeklyTokens?
+            "今天含 "+m.Start.ToString("HH:mm")+" 重置前的用量。两天都按本机记录估算，含空闲时间。":
+            "按同一账号、同一套餐的本机记录折算，平均速度包含空闲时间。";
+        Txt(dateNote,x-1,y+146,w,23,13,Gray);
+        Rule(237);
+        Txt("历次周额度",x-1,246,w/2,30,18,Ink,true);
+        Txt("同账号、同套餐  ·  共 "+m.Cycles.Count+" 期",x+w/2,246,w-w/2,30,13,Gray,false,2);
+        int a=w*29/100,b=w*20/100,cw=w*25/100,dw=w-a-b-cw;
+        int xB=x+a,xC=xB+b,xD=xC+cw;
+        Txt("首次记录",x-1,280,a,22,14,Gray);
+        Txt("本机已用",xB,280,b,22,14,Gray,false,2);
+        Txt("满周估算",xC,280,cw,22,14,Gray,false,2);
+        Txt("与上期比",xD,280,dw,22,14,Gray,false,2);
+        int size=HistoryPageSize();
+        comparePage=Math.Min(comparePage,LastHistoryPage());
+        int room=H-382;
+        int rowSize=Math.Min(61,room/Math.Min(size,m.Cycles.Count));
+        for(int j=0;j<size;j++){
+            int ix=j+size*comparePage;
+            if(ix>=m.Cycles.Count)break;
+            var cycle=m.Cycles[ix];bool live=cycle==m.Active&&m.Valid;
+            int ry=306+j*rowSize;
+            long full=live?m.FullTokens:cycle.Capacity;
+            Color fg=live?Teal:Ink;
+            var prior=ix+1<m.Cycles.Count?m.Cycles[ix+1]:null;
+            string delta="—";
+            if(live&&m.Prior&&cycle.Accepted.Count==0)delta="沿用历史";
+            else if(full>0&&prior!=null&&prior.Reliable&&(live||cycle.Reliable)){
+                double pct=100d*(full-prior.Capacity)/prior.Capacity;
+                delta=Math.Abs(pct)<.05?"持平":(pct>0?"+":"−")+Math.Abs(pct).ToString("F1")+"%";
+            }
+            Txt((live?"本期  ":"")+cycle.First.ToString("MM/dd HH:mm"),x-1,ry,a+2,25,14,fg,true);
+            Txt(Meter.Units(cycle.Tokens),xB,ry,b,25,15,fg,true,2,true);
+            Txt(full>0?Meter.Units(full):"—",xC,ry,cw,25,16,fg,true,2,true);
+            Txt(delta,xD,ry,dw,25,15,fg,true,2);
+            string source=live&&m.Prior?"历史数据占估算的 "+(m.HistoricalPart*100).ToString("F0")+"%":cycle.Reliable?"按该期用法估算":"样本较少";
+            string consumption="官方剩余 "+(100-cycle.FirstUsed)+"% → "+(100-cycle.Track.Level)+"%";
+            Txt(consumption+"     "+source,x-1,ry+22,w-4,22,13,Gray);
+            if(j+1<size&&ix+1<m.Cycles.Count)Rule(ry+rowSize-2);
+        }
+        if(LastHistoryPage()>0){
+            if(comparePage>0)Btn("上一页",x,H-78,64,24,delegate{comparePage--;},false,true);
+            Txt((comparePage+1)+" / "+(LastHistoryPage()+1),x,H-78,w,24,13,Gray,false,1);
+            if(comparePage<LastHistoryPage())Btn("下一页",right-64,H-78,64,24,delegate{comparePage++;},false,true);
+        }
+        Rule(H-51);
+        Txt("满周估算按 100% 折算。模型、速度和缓存都会改变可用 Token 数。",x-1,H-49,w+2,23,13,Gray);
+        Txt("重置后先沿用历史数据，随后逐步改用本期用量。",x-1,H-27,w+2,22,13,Gray);
+    }
+    void Explain()
+    {
+        int top=68,step=Math.Min(114,(H-137)/5);
+        Info(top,"预计周剩余","重置后先参考同账号、同套餐的历史记录，随后逐步改用本期数据。","从最新官方整数扣除后续预计消耗。小数会受其他设备和延迟记账影响。");
+        Info(top+step,"每小时预测","按所选时段的平均速度推算，包含空闲时间。","剩余时长按预计剩余除以每小时消耗计算。若先重置则标注理论时长。");
+        Info(top+2*step,"用量折线图","每个读数对应一段时间的 Token 用量。越高表示消耗越快。","鼠标移到线上可查看数值，移开后图表继续更新。");
+        Info(top+3*step,"按对话和按每次提问","一次提问包括你发出任务后，这轮回复和它带起的子任务。","列表独立于上方筛选。绿色为最近 60 秒用量，小字为本机累计。");
+        Info(top+4*step,"Token 的单位","1M = 1,000,000 Token，1B = 1,000M。输入包含缓存，输出包含推理。","满周估算取决于用法。选“历史对比”查看每天和各周期的差别。");
+        Rule(H-65);
+        string note=m!=null&&m.Calibrated?"用于估算的 "+Meter.Units(m.SampleTokens)+" Token 中，缓存输入占 "+(100*m.CacheShare).ToString("F1")+"%。":"记录不足时只显示官方剩余和本机 Token 用量。";
+        Txt(note,Side,H-63,Inner,30,14,Teal,true);
+        Txt("每 1.5 秒检查本机新记录。无需联网，关闭即退出。",Side,H-34,Inner,25,13,Gray);
+    }
+    void Info(int y,string title,string one,string two)
+    {
+        int sz=W<525?13:14;
+        Txt(title,Side,y,Inner,26,16,Ink,true);
+        Txt(one,Side,y+27,Inner,22,sz,Gray);
+        Txt(two,Side,y+49,Inner,22,sz,Gray);
+    }
+#if PREVIEW
+    void Shot(string path,int w,int h,float scale)
+    {
+        var size=new Size((int)(w*scale),(int)(h*scale));
+        Arrange(size,scale);
+        using(var b=new Bitmap(size.Width,size.Height))
+        using(var gr=Graphics.FromImage(b)){PaintPanel(gr);b.Save(path+".png");}
+    }
+    internal void Preview(Meter data,string path)
+    {
+        m=data;Rebuild();
+        Shot(path+"main",604,728,1);
+        compare=true; Shot(path+"compare",604,728,1); Shot(path+"comparemin",488,554,1); Shot(path+"compare125",604,728,1.25f); compare=false;
+        small=true;Shot(path+"small",408,188,1);Shot(path+"tiny",376,168,1);
+        small=false;help=true;Shot(path+"help",488,554,1);
+        help=false;
+        Shot(path+"narrow",488,554,1);Shot(path+"large",840,960,1);Shot(path+"dpi",604,728,1.25f);
+        turns=true;sort=1;Rebuild();
+        if(d!=null&&groups.Count>0)selected=groups[0].Id;
+        Shot(path+"detail",488,554,1);
+        selected=null;marked=m.Now.AddSeconds(-90);Rebuild();
+        Shot(path+"mark",604,728,1);
+        marked=null;period=-1;Rebuild();Shot(path+"all",604,728,1);
+    }
+#endif
+}
+internal static class App
+{
+    [STAThread] static void Main()
+    {
+        CultureInfo.CurrentCulture=CultureInfo.GetCultureInfo("zh-CN");
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        string home=Environment.GetEnvironmentVariable("CODEX_HOME");
+        if(String.IsNullOrWhiteSpace(home))home=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".codex");
+#if PREVIEW
+        using(var form=new Dashboard("",true))form.Preview(Demo.Create(),"");
+#else
+        Application.Run(new Dashboard(home,false));
+#endif
+    }
+}

@@ -1,0 +1,11 @@
+/build/
+*.exe
+*.pdb
+*.lnk
+*.jsonl
+*.log
+*.ico
+*.user
+.vs/
+.env
+.codex/

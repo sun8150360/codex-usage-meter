@@ -1,0 +1,39 @@
+using System;
+using System.Text;
+using System.IO;
+using System.Linq;
+class IncrementTest {
+    static string stamp = DateTime.UtcNow.ToString("o");
+    static int n=0;
+    static string Row(string type,string p) { return "{\"timestamp\":\""+stamp+"\",\"type\":\""+type+"\",\"ordinal\":"+(n++)+",\"payload\":{"+p+"}}\n"; }
+    static string Count(long t,long last,int remain,string bucket="codex"){
+        return Row("event_msg", "\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":"+t+",\"cached_input_tokens\":"+(t/2)+",\"output_tokens\":"+t+"},\"last_token_usage\":{\"input_tokens\":"+last+",\"cached_input_tokens\":"+(last/2)+",\"output_tokens\":"+last+"}},\"rate_limits\":{\"limit_id\":\""+bucket+"\",\"primary\":{\"window_minutes\":300,\"used_percent\":1},\"secondary\":{\"window_minutes\":10080,\"used_percent\":"+remain+",\"resets_at\":"+DateTimeOffset.UtcNow.AddDays(4).ToUnixTimeSeconds()+"}}");}
+    static void Confirm(bool cond, string why){if(!cond)throw new Exception("FAILED "+why);Console.WriteLine("OK "+why);}
+    static void Main(){
+        var home="readtest_inputs"; Directory.CreateDirectory(home+"\\sessions");
+        var p=home+"\\sessions\\rollout-x.jsonl";
+        string meta=Row("session_meta","\"id\":\"child\",\"parent_thread_id\":\"root\",\"creator_account_id\":\"acct\",\"subagent_history_start_ordinal\":3");
+        string m=meta+Row("session_meta","\"id\":\"parent\"")+Count(21,21,8);
+        m+=Row("event_msg","\"type\":\"thread_settings_applied\",\"thread_settings\":{\"service_tier\":\"priority\"}");
+        m+=Row("turn_context","\"model\":\"gpt-6.3-astra\",\"turn_id\":\"a\",\"root_turn_id\":\"b\"");
+        m+=Row("response_item","\"data\":\""+new String('a',3145728)+"\"");
+        m+=Count(28,7,9)+Count(28,7,9);
+        string half=Count(33,5,10);
+        File.WriteAllText(p,m+half.Substring(0,200));
+        File.WriteAllText(home+"\\session_index.jsonl","{\"id\":\"child\",\"thread_name\":\"cw\"}\n");
+        var r=new UsageReader(home);
+        var v=r.Scan();
+        Confirm(r.Errors==0&&r.Titles["child"]=="cw", "titles");
+        Confirm(v.Count==2&&v[0].Input==7&&v[0].Output==7&&v[1].Input==0&&v[1].Output==0,"dedupe, fork, large irrelevant lines");
+        Confirm(v.All(x=>x.FileId=="child"&&x.ParentId=="root"&&x.Account=="acct"&&x.Turn=="b"&&x.Tier=="priority"&&x.Used==9),"metadata, tier, secondary window");
+        Confirm(r.Scan().Count==2,"no double count on refresh");
+        File.AppendAllText(p,half.Substring(200));
+        v=r.Scan();Confirm(v.Count==3&&v.Last().Input==5&&v.Last().Used==10,"resume partial line");
+        File.AppendAllText(p,Count(40,7,50,"other")+Count(46,6,11));
+        v=r.Scan();Confirm(v.Count==4&&v.Last().Input==6&&v.Last().Used==11,"skip separate bucket");
+        File.AppendAllText(p,Row("turn_context","\"model\":\"codex-auto-review\"")+Count(50,4,12));
+        v=r.Scan();Confirm(v.Count==5&&v.Last().Input==0&&v.Last().Output==0&&v.Last().Used==12,"auto-review");
+        File.WriteAllText(p,meta+Count(4,4,1));
+        v=r.Scan();Confirm(v.Count==1&&v.Last().Input==4&&v.Last().Used==1,"log replacement");
+    }
+}

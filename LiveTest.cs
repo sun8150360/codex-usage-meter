@@ -1,0 +1,96 @@
+using System;
+using System.IO;
+using System.Reflection;
+using System.Windows.Forms;
+using System.Drawing;
+using System.Drawing.Imaging;
+
+public class LiveTest {
+ const BindingFlags A=BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Instance;
+ static Form form;static Type t;static string file;
+ static object Get(object target,string k){return target.GetType().GetField(k,A).GetValue(target);}
+ static object RunValue(string name,params object[] data){return t.GetMethod(name,A).Invoke(form,data);}
+ static void Run(string name,params object[] data){t.GetMethod(name,A).Invoke(form,data);}
+ static string Usage(int pct,int count){
+   var stamp=DateTime.UtcNow.ToString("o");
+   var reset=DateTimeOffset.UtcNow.ToUnixTimeSeconds()+32400;
+   return "{\"timestamp\":\""+stamp+"\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":"+count+",\"output_tokens\":1},\"last_token_usage\":{\"input_tokens\":25,\"output_tokens\":1}},\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"window_minutes\":10080,\"used_percent\":"+pct+",\"resets_at\":"+reset+"}}}}\n";
+ }
+ static void Assert(bool ok,string msg){if(!ok)throw new Exception(msg);Console.WriteLine("PASS "+msg);}
+ static double Percent(){return (double)Get(Get(form,"m"),"Used");}
+ [STAThread]public static void Main(){
+    Application.EnableVisualStyles();
+    Application.SetCompatibleTextRenderingDefault(false);
+    string root=Path.GetFullPath("smoke_data");
+    Directory.CreateDirectory(Path.Combine(root,"sessions"));
+    file=Path.Combine(root,"sessions","test.jsonl");
+    File.WriteAllText(file,"{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"turn_id\":\"turn\"}}\n"+Usage(5,25)+Usage(6,125)+Usage(7,225)+Usage(8,325)+Usage(9,425));
+    var lib=Assembly.LoadFrom("CodexMeter.exe");t=lib.GetType("Dashboard");
+    form=(Form)Activator.CreateInstance(t,A,null,new object[]{root,false},null);
+    Assert(!form.Visible,"test instance stays offscreen");
+    var timer=(Timer)Get(form,"timer");
+    Assert(timer.Interval==1500,"refresh interval");
+    var t2=new Timer{Interval=150};
+    int phase=0,ticks=0;
+    Exception error=null;
+    t2.Tick+=delegate{
+      try{
+       if(++ticks>65)throw new Exception("update timeout");
+       if(phase==0){Run("Fetch");timer.Start();phase++;return;}
+       if(Get(form,"m")==null)return;
+       if(phase==1){
+        Assert(Percent()==9,"91 percent initial value");
+        Run("StartMark");File.AppendAllText(file,Usage(9,445));phase++;return;
+       }
+       if(phase==2&&form.Text.Contains("90.8000%")){
+         Assert(Percent()==9,"same official value, decimal update");
+         File.AppendAllText(file,Usage(10,525));phase++;return;
+       }
+       if(phase==3&&Percent()==10){
+         Assert(form.Text.Contains("90.0000%"),"timer updates title and reading");
+         Assert((double)Get(Get(form,"d"),"Value")>0,"marked interval received data");
+         Assert((int)RunValue("FontPx",46)<(int)RunValue("Px",46f),"main percentage smaller");
+         foreach(int fs in new[]{13,14,15,16,17,19,20,21,23,25,36,41,46}){
+             int size=(int)RunValue("FontPx",fs);
+             int prev=(int)RunValue("Px",(float)fs);
+             if(size>=prev||size<prev*0.8)throw new Exception("font regression "+fs);
+         }
+         Console.WriteLine("PASS all label, button, chart and numeric sizes smaller");
+         t.GetField("compare",A).SetValue(form,true);
+         using(var canvas=new Bitmap(form.ClientSize.Width,form.ClientSize.Height))
+         using(var gr=Graphics.FromImage(canvas))Run("PaintPanel",gr);
+         Assert((bool)Get(form,"compare"),"comparison page render");
+         Run("OnKeyDown",new KeyEventArgs(Keys.Escape));
+         Assert(!(bool)Get(form,"compare"),"return from comparison");
+         var full=form.ClientSize;
+         Run("Toggle");Assert(form.ClientSize.Width<full.Width,"compact view");
+         Run("Toggle");Assert(form.ClientSize==full,"restore size");
+         Assert(form.FormBorderStyle==FormBorderStyle.Sizable&&form.MaximizeBox,"resizable border + maximize");
+         form.ClientSize=new Size(760,850);
+         var saved=form.ClientSize;
+         Run("Toggle");Run("Toggle");Assert(form.ClientSize==saved,"resized window preserved after compact mode");
+         foreach(Size s in new[]{new Size(490,558),new Size(606,733),new Size(1000,900)}){
+           form.ClientSize=s;
+           using(var canvas=new Bitmap(form.ClientSize.Width,form.ClientSize.Height))
+           using(var gr=Graphics.FromImage(canvas))Run("PaintPanel",gr);
+           Assert((int)Get(form,"PageSize")>0 && (int)Get(form,"W")>=488,"layout "+s.ToString());
+         }
+         var original=((System.Collections.IList)Get(form,"groups"))[0];
+         foreach(int minutes in new[]{5,30,60,0,-1}){
+           Run("Window",minutes);
+           var rows=(System.Collections.IList)Get(form,"groups");
+           Assert(rows.Count==1 && Get(rows[0],"Recent").Equals(Get(original,"Recent")) &&
+              Get(rows[0],"Total").Equals(Get(original,"Total")) &&
+              (long)Get(original,"Total")>=(long)Get(Get(form,"d"),"Tokens"),
+              "list independent of chart window "+minutes);
+         }
+         Assert(Get(form,"marked")==null,"exit manual measurement");
+         Console.WriteLine("Tested release binary. Elapsed approx. "+ticks*150+" ms");
+         phase++;Application.ExitThread();
+       }
+      }catch(Exception ex){error=ex;Application.ExitThread();}
+    };
+    t2.Start();Application.Run();t2.Dispose();form.Dispose();
+    if(error!=null)throw error;
+ }
+}
