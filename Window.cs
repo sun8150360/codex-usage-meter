@@ -230,7 +230,7 @@ internal sealed class Dashboard : Form
         try{
             var data=await Task.Run(delegate{
                 var rows=reader.Scan();
-                return Meter.Build(rows,reader.Titles,DateTime.Now,reader.Errors);
+                return Meter.Build(rows,reader.Titles,DateTime.Now,reader.Errors,reader.LatestSettings);
             });
             if(IsDisposed)return;
             if(m!=null && m.Valid && (Math.Abs((m.Reset-data.Reset).TotalSeconds)>90||m.Account!=data.Account||m.Plan!=data.Plan)){
@@ -453,10 +453,10 @@ internal sealed class Dashboard : Form
             if(Hot(Side-5,y,Inner+10,rowH,delegate{selected=row.Id;}))Block(Side-5,y,Inner+10,rowH,Light,6);
             int textY=y+(rowH-45)/2;
             Txt(row.Title,Side-1,textY,Inner-178,24,15,Ink,true);
-            var modes=row.Items.Select(z=>Meter.Mode(z.Row)).Distinct().ToArray();
             string format=row.First.Date!=row.Last.Date?"MM/dd HH:mm":"HH:mm:ss";
-            string sub=(row.First.Date==row.Last.Date&&row.First.Date!=m.Now.Date?row.First.ToString("M/d "):"")+row.First.ToString(format)+" – "+row.Last.ToString(format)+"    "+(modes.Length==1?modes[0]:"多种速度");
-            Txt(sub,Side-1,textY+21,Inner-170,22,13,Gray);
+            string sub=(row.First.Date==row.Last.Date&&row.First.Date!=m.Now.Date?row.First.ToString("M/d "):"")+row.First.ToString(format)+" – "+row.Last.ToString(format);
+            Txt(SpeedLabel(row),Side-1,textY+21,78,22,13,Ink,true);
+            Txt(sub,Side+73,textY+21,Inner-247,22,13,Gray);
             Txt(Meter.Units(row.Recent)+" Token/分",RightEdge-183,textY,170,24,16,Teal,true,2);
             Txt((turns?"本次累计 ":"对话累计 ")+Meter.Units(row.Total),RightEdge-188,textY+21,174,22,13,Ink,false,2);
             Txt("›",RightEdge-11,textY+5,13,30,18,Gray,false,2);
@@ -465,13 +465,19 @@ internal sealed class Dashboard : Form
         Txt(groups.Count>0?(page+1)+" / "+((groups.Count+PageSize-1)/PageSize)+"     绿色为每分钟用量，选择一项查看明细":"",88,H-56,W-176,25,13,Gray,false,1);
         if((page+1)*PageSize<groups.Count)Btn("下一页",RightEdge-63,H-56,66,25,delegate{page++;},false,true);
     }
+    string SpeedLabel(Group row)
+    {
+        if(row.Speed=="未标速度")return "速度未记录";
+        return (turns?"本轮：":"当前：")+row.Speed;
+    }
     void Detail(Group row)
     {
         int top=284;
         int step=Math.Min(66,(H-top-118)/4);
         Rule(top-6);
         Btn("‹ 返回",Side,top+6,65,30,delegate{selected=null;});
-        Txt(row.Title,Side+76,top+6,Inner-76,30,16,Ink,true);
+        Txt(row.Title,Side+76,top+6,Inner-176,30,16,Ink,true);
+        Txt(SpeedLabel(row),RightEdge-97,top+6,97,30,15,Teal,true,2);
         Txt(Stamp(row.First)+" – "+Stamp(row.Last)+"    共 "+row.Items.Count+" 条用量记录",Side-1,top+39,Inner,25,14,Gray);
         long input=row.Items.Sum(z=>z.Row.Input),cache=row.Items.Sum(z=>z.Row.Cached),output=row.Items.Sum(z=>z.Row.Output);
         int x=Side;
@@ -481,7 +487,7 @@ internal sealed class Dashboard : Form
         }
         string models=String.Join("  /  ",row.Items.Select(z=>(z.Row.Model??"?").Replace("gpt-","")+" "+Meter.Mode(z.Row)).Distinct());
         int pos=top+124;
-        Txt("模型与速度",Side,pos,122,25,14,Gray);
+        Txt("历史模型与速度",Side,pos,115,25,14,Gray);
         Txt(models,Side+115,pos,Inner-115,25,14,Ink,false,2);
         Txt("最近 60 秒",Side,pos+step,195,25,14,Gray);
         Txt(Meter.Units(row.Recent)+" Token",W/2,pos+step,W/2-Side,25,17,Teal,true,2,true);
@@ -613,7 +619,7 @@ internal sealed class Dashboard : Form
         Info(top,"预计周剩余","重置后先参考同账号、同套餐的历史记录，随后逐步改用本期数据。","从最新官方整数扣除后续预计消耗。小数会受其他设备和延迟记账影响。");
         Info(top+step,"每小时预测","按所选时段的平均速度推算，包含空闲时间。","剩余时长按预计剩余除以每小时消耗计算。若先重置则标注理论时长。");
         Info(top+2*step,"用量折线图","每个读数对应一段时间的 Token 用量。越高表示消耗越快。","鼠标移到线上可查看数值，移开后图表继续更新。");
-        Info(top+3*step,"按对话和按每次提问","一次提问包括你发出任务后，这轮回复和它带起的子任务。","列表独立于上方筛选。绿色为最近 60 秒用量，小字为本机累计。");
+        Info(top+3*step,"按对话和按每次提问","当前速度取主对话最新设置。本轮速度取该轮最后一条主对话用量记录。","用量含子任务，独立于上方筛选。绿色为最近 60 秒用量，小字为本机累计。");
         Info(top+4*step,"Token 的单位","1M = 1,000,000 Token，1B = 1,000M。输入包含缓存，输出包含推理。","满周估算取决于用法。选“历史对比”查看每天和各周期的差别。");
         Rule(H-65);
         string note=m!=null&&m.Calibrated?"用于估算的 "+Meter.Units(m.SampleTokens)+" Token 中，缓存输入占 "+(100*m.CacheShare).ToString("F1")+"%。":"记录不足时只显示官方剩余和本机 Token 用量。";

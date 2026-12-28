@@ -35,6 +35,7 @@ public sealed class UsageReader
     private DateTime cutoff;
     public int Errors { get; private set; }
     public Dictionary<string, string> Titles { get; private set; }
+    public List<UsageRow> LatestSettings { get; private set; }
 
     private sealed class Cursor
     {
@@ -43,6 +44,7 @@ public sealed class UsageReader
         public bool HasMeta, OtherProvider;
         public string Id = "", Parent = "", Account = "", Turn = "", Model = "";
         public string Tier;
+        public UsageRow LastSetting;
         public long Input, Cached, Output;
         public bool HaveTotal;
         public int BadLines;
@@ -118,8 +120,10 @@ public sealed class UsageReader
         {
             foreach (FileInfo f in pending) if (!Refresh(f, primaryBuffer)) Errors++;
         }
+        LatestSettings = new List<UsageRow>();
         foreach (Cursor c in files.Values)
         {
+            if (c.LastSetting != null) LatestSettings.Add(c.LastSetting);
             Errors += c.BadLines;
             c.Rows.RemoveAll(IsExpired);
             result.AddRange(c.Rows);
@@ -247,6 +251,19 @@ public sealed class UsageReader
         return false;
     }
 
+    // Keep settings separate from token samples. Switching speed must not change past costs.
+    private static void ReadSpeed(Cursor c, Map row, Map settings)
+    {
+        if (settings == null || !settings.ContainsKey("service_tier")) return;
+        long ordinal = Number(row, "ordinal", -1);
+        if (ordinal >= 0 && ordinal < c.SkipBefore) return;
+        DateTime at = ParseTime(Text(row, "timestamp"));
+        if (at < c.Started || (c.LastSetting != null && at < c.LastSetting.Time)) return;
+        c.Tier = settings["service_tier"] as string;
+        c.LastSetting = new UsageRow { FileId=c.Id, Account=c.Account, ParentId=c.Parent,
+                                     Tier=c.Tier, Time=at };
+    }
+
     private void Consume(Cursor c, byte[] bytes, int start, int len, JavaScriptSerializer parser)
     {
         if (!IsMetadata(bytes, start, len)) return;
@@ -282,7 +299,7 @@ public sealed class UsageReader
         if (type == "turn_context")
         {
             c.Model = Text(p, "model");
-            if (p.ContainsKey("service_tier")) c.Tier = p["service_tier"] as string;
+            if (c.Model != "codex-auto-review") ReadSpeed(c, row, p);
             c.Turn = Text(p, "root_turn_id");
             if (c.Turn.Length == 0) c.Turn = Text(p, "turn_id");
             return;
@@ -290,9 +307,7 @@ public sealed class UsageReader
         if (type != "event_msg") return;
         if (Text(p, "type") == "thread_settings_applied")
         {
-            Map settings = Sub(p, "thread_settings");
-            if (settings != null && settings.ContainsKey("service_tier"))
-                c.Tier = settings["service_tier"] as string;
+            ReadSpeed(c, row, Sub(p, "thread_settings"));
             return;
         }
         if (Text(p, "type") != "token_count") return;

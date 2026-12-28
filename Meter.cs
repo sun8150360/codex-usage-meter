@@ -126,6 +126,7 @@ internal sealed class Meter
     internal History ThisWeek=new History();
     internal List<Reading> Events=new List<Reading>();
     internal List<Reading> All=new List<Reading>();
+    internal readonly Dictionary<string,UsageRow> Settings=new Dictionary<string,UsageRow>();
     internal long WeeklyTokens, FullTokens, SampleTokens;
     internal double CacheShare;
     internal string Account,Plan;
@@ -218,13 +219,19 @@ internal sealed class Meter
         SampleTokens=Sample.Sum(t=>t.Tokens);
         if(SampleTokens>0)CacheShare=Sample.Sum(t=>t.Cached)/(double)SampleTokens;
     }
-    internal static Meter Build(List<UsageRow> source,Dictionary<string,string> names,DateTime now,int errors)
+    internal static Meter Build(List<UsageRow> source,Dictionary<string,string> names,DateTime now,int errors,
+                                IEnumerable<UsageRow> settings=null)
     {
         Meter m=new Meter{Now=now,Errors=errors};
         var rows=source.Where(x=>x.Time<=now).OrderBy(x=>x.Time).ToList();
         UsageRow last=rows.LastOrDefault(HasWeek);
         if(last==null)return m;
         m.Account=last.Account;m.Plan=last.Plan;
+        if(settings!=null)foreach(var s in settings){
+            if(s.Time>now||s.Account!=m.Account||String.IsNullOrEmpty(s.FileId)||!String.IsNullOrEmpty(s.ParentId))continue;
+            UsageRow old;
+            if(!m.Settings.TryGetValue(s.FileId,out old)||s.Time>=old.Time)m.Settings[s.FileId]=s;
+        }
         var related=rows.Where(r=>String.Equals(last.Account,r.Account,StringComparison.Ordinal)).ToList();
         var parents=new Dictionary<string,string>();
         foreach(var r in related)
@@ -284,9 +291,18 @@ internal sealed class Group
     internal List<Reading> Items;
     internal DateTime First,Last;
     internal long Recent,Total;
-    Group(string id,List<Reading> data,DateTime now)
+    internal string Speed;
+    Group(string id,List<Reading> data,Meter m,bool turns)
     {
+        DateTime now=m.Now;
         Id=id;Items=data;Title=data[0].Label;First=data[0].At;Last=data[data.Count-1].At;
+        // Child tasks count towards usage but cannot select the parent conversation's speed.
+        string root=data[0].Chat;
+        var latest=data.LastOrDefault(i=>i.Row.FileId==root);
+        UsageRow speed=latest==null?null:latest.Row,setting;
+        if(!turns&&m.Settings.TryGetValue(root,out setting)&&(speed==null||setting.Time>=speed.Time))
+            speed=setting;
+        Speed=speed==null?"未标速度":Meter.Mode(speed);
         Total=data.Sum(i=>i.Tokens);
         DateTime cutoff=now.AddSeconds(-60);
         Recent=data.Where(i=>i.At>cutoff && i.At<=now).Sum(i=>i.Tokens);
@@ -295,7 +311,7 @@ internal sealed class Group
     internal static List<Group> Build(Meter m,bool turns,int sort)
     {
         var rows=m.All.GroupBy(i=>turns?i.Turn:i.Chat)
-            .Select(g=>new Group(g.Key,g.ToList(),m.Now));
+            .Select(g=>new Group(g.Key,g.ToList(),m,turns));
         if(sort==1)return rows.OrderByDescending(g=>g.Recent).ThenByDescending(g=>g.Last).ToList();
         if(sort==2)return rows.OrderByDescending(g=>g.Total).ThenByDescending(g=>g.Last).ToList();
         return rows.OrderByDescending(g=>g.Last).ToList();

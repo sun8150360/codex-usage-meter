@@ -18,7 +18,8 @@ internal static class Demo
             int input = (int)((110000 + 49000 * Math.Sin(i / 8.0)) * (0.42 + rng.NextDouble()));
             rows.Add(new UsageRow {
                 FileId = id.ToString(), Turn = id + "-" + i / 60, Account = "demo",
-                Plan = "pro", Model = "gpt-6.3-astra", Tier = "default",
+                Plan = "pro", Model = "gpt-6.3-astra",
+                Tier = (id == 1 || (id == 0 && i < 240)) ? "priority" : "default",
                 Time = now.AddSeconds((i - 720) * 10 - 1), Reset = Meter.Unix(now.AddDays(4)),
                 Used = i / 57, Input = input, Cached = input * 9 / 10, Output = rng.Next(80, 500)
             });

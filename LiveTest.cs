@@ -18,13 +18,17 @@ public class LiveTest {
  }
  static void Assert(bool ok,string msg){if(!ok)throw new Exception(msg);Console.WriteLine("PASS "+msg);}
  static double Percent(){return (double)Get(Get(form,"m"),"Used");}
+ static string CurrentSpeed(){
+    object group=((System.Collections.IList)Get(form,"groups"))[0];
+    return (string)RunValue("SpeedLabel",group);
+ }
  [STAThread]public static void Main(){
     Application.EnableVisualStyles();
     Application.SetCompatibleTextRenderingDefault(false);
     string root=Path.GetFullPath("smoke_data");
     Directory.CreateDirectory(Path.Combine(root,"sessions"));
     file=Path.Combine(root,"sessions","test.jsonl");
-    File.WriteAllText(file,"{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"turn_id\":\"turn\"}}\n"+Usage(5,25)+Usage(6,125)+Usage(7,225)+Usage(8,325)+Usage(9,425));
+    File.WriteAllText(file,"{\"timestamp\":\""+DateTime.UtcNow.ToString("o")+"\",\"type\":\"turn_context\",\"payload\":{\"service_tier\":\"default\",\"model\":\"gpt-6.3-astra\",\"turn_id\":\"turn\"}}\n"+Usage(5,25)+Usage(6,125)+Usage(7,225)+Usage(8,325)+Usage(9,425));
     var lib=Assembly.LoadFrom("CodexMeter.exe");t=lib.GetType("Dashboard");
     form=(Form)Activator.CreateInstance(t,A,null,new object[]{root,false},null);
     Assert(!form.Visible,"test instance stays offscreen");
@@ -40,6 +44,7 @@ public class LiveTest {
        if(Get(form,"m")==null)return;
        if(phase==1){
         Assert(Percent()==9,"91 percent initial value");
+        Assert(CurrentSpeed()=="当前：标准","standard speed from turn context");
         Run("StartMark");File.AppendAllText(file,Usage(9,445));phase++;return;
        }
        if(phase==2&&form.Text.Contains("90.8000%")){
@@ -85,6 +90,13 @@ public class LiveTest {
               "list independent of chart window "+minutes);
          }
          Assert(Get(form,"marked")==null,"exit manual measurement");
+         File.AppendAllText(file,"{\"timestamp\":\""+DateTime.UtcNow.ToString("o")+"\",\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\",\"thread_settings\":{\"service_tier\":\"priority\"}}}\n");
+         phase++;return;
+       }
+       if(phase==4&&CurrentSpeed()=="当前：快速"){
+         Assert(form.Text.Contains("90.0000%"),"speed updates without new usage or changed balance");
+         t.GetField("turns",A).SetValue(form,true);Run("Rebuild");
+         Assert(CurrentSpeed()=="本轮：标准","past turn retains its actual speed");
          Console.WriteLine("Tested release binary. Elapsed approx. "+ticks*150+" ms");
          phase++;Application.ExitThread();
        }

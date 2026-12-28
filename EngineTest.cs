@@ -87,6 +87,21 @@ public class EngineTest {
     fresh.Plan="other";a=B(rows);
     Is(!a.Calibrated&&!a.Prior,"plan isolation");
     fresh.Used=1.5;Is(B(rows).Remaining=="98.5%","official fractional value preserved if available");
+    var mixed=new List<UsageRow>{E(-7,11,100,"a","priority"),E(-3,12),E(-2,12,100,"b","priority")};
+    var baseline=B(mixed);
+    Is(Group.Build(baseline,false,0).Single().Speed=="标准","latest parent wins over older fast and newer child");
+    var modes=new List<UsageRow>{E(-1,12,0,"a","priority"),E(0,12,0,"b","default")};
+    var switched=Meter.Build(mixed,new Dictionary<string,string>(),now,0,modes);
+    Is(Group.Build(switched,false,0).Single().Speed=="快速","latest parent setting wins even without usage");
+    Is(Group.Build(switched,true,0).Single().Speed=="标准","historical turn ignores later settings");
+    Is(switched.WeeklyTokens==baseline.WeeklyTokens&&switched.All.Sum(i=>i.Value)==baseline.All.Sum(i=>i.Value),"settings do not reprice past use");
+    var foreign=E(0,12);foreign.Account="other";modes.Add(foreign);
+    modes.Add(E(1,12));modes.Add(E(-5,12));
+    Is(Group.Build(Meter.Build(mixed,new Dictionary<string,string>(),now,0,modes),false,0).Single().Speed=="快速","ignore future, foreign and stale settings");
+    modes.Add(E(0,12,0,"a","ultra_fast"));
+    Is(Group.Build(Meter.Build(mixed,new Dictionary<string,string>(),now,0,modes),false,0).Single().Speed=="极速","ultrafast setting");
+    mixed[1].Tier=null;
+    Is(Group.Build(B(mixed),false,0).Single().Speed=="未标速度","missing speed is not assumed standard");
     Console.WriteLine("TOTAL "+n);
  }
 }
