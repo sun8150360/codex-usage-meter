@@ -32,13 +32,13 @@ internal sealed class History
     internal int Level = -1;
     internal bool IsFirst = true;
     internal bool Mixed;
-    public void Push(UsageRow row, double value)
+    public void Push(UsageRow row, double value, bool useSnapshot=true)
     {
         Current+=value;
         tokens+=row.Input+row.Output;
         cached+=row.Cached;
         if(value==0 && row.Input+row.Output>0) Mixed=true;
-        if(row.Used<0 || row.Used>100 || row.Used%1!=0)return;
+        if(!useSnapshot || row.Used<0 || row.Used>100 || row.Used%1!=0)return;
         int v=(int)row.Used;
         if(v<=Level)return;
         if(Level>=0 && v==Level+1)
@@ -65,11 +65,11 @@ internal sealed class Cycle
     internal double Scale;
     internal long Capacity;
     internal bool Reliable { get { return Accepted.Count>=3; } }
-    internal void Add(UsageRow r,double w)
+    internal void Add(UsageRow r,double w,bool useSnapshot=true)
     {
         Last=r.Time;
         Tokens+=r.Input+r.Output;
-        Track.Push(r,w);
+        Track.Push(r,w,useSnapshot);
     }
     internal void Finish(double previousScale)
     {
@@ -222,6 +222,13 @@ internal sealed class Meter
     {
         return r.Used>=0 && r.Used<=100 && r.Reset>1500000000 && r.Reset<4102444800;
     }
+    // A delayed, unlabeled snapshot can shift its deadline by the request latency.
+    // Its inferred week cannot have started before the previous verified reading.
+    static bool Delayed(UsageRow r,long previous,DateTime observed)
+    {
+        return String.IsNullOrWhiteSpace(r.Plan)&&HasWeek(r)&&r.Reset>previous+90&&
+            Unix(r.Time)<previous&&r.Reset-604800<Unix(observed)-90;
+    }
     // Replay all local periods. Early resets may be separated by hours, not days.
     // The raw counts stay in their own periods. Only the rate estimate carries forward.
     void Calibrate()
@@ -280,7 +287,7 @@ internal sealed class Meter
         // from this account and this weekly window, never from an older cycle.
         if(String.IsNullOrWhiteSpace(m.Plan)&&HasWeek(last)){
             var known=related.LastOrDefault(r=>HasWeek(r)&&!r.Compaction&&
-                !String.IsNullOrWhiteSpace(r.Plan)&&Math.Abs(r.Reset-last.Reset)<=90);
+                !String.IsNullOrWhiteSpace(r.Plan)&&(Math.Abs(r.Reset-last.Reset)<=90||Delayed(last,r.Reset,r.Time)));
             if(known!=null)m.Plan=known.Plan;
         }
         m.Start=now.AddDays(-7);
@@ -301,12 +308,14 @@ internal sealed class Meter
         {
             double w=Weight(r);
             bool unlabeled=String.IsNullOrWhiteSpace(r.Plan);
+            bool delayed=current!=null&&Delayed(r,current.Stamp,current.LastSnapshot);
             bool inWindow=HasWeek(r)&&(Math.Abs(r.Reset-last.Reset)<=90||
                 (current!=null&&Math.Abs(r.Reset-current.Stamp)<=90));
             bool same=!r.Compaction&&(r.Plan==m.Plan||
-                (unlabeled&&(inWindow||(r.Reset==0&&current!=null))));
+                (unlabeled&&(delayed||inWindow||(r.Reset==0&&current!=null))));
             bool belongs=false;
-            if(same&&HasWeek(r)&&r.Time>=Local(r.Reset-604890)&&r.Time<Local(r.Reset))
+            if(same&&delayed)belongs=true;
+            else if(same&&HasWeek(r)&&r.Time>=Local(r.Reset-604890)&&r.Time<Local(r.Reset))
             {
                 if(current==null||r.Reset>current.Stamp+90)
                 {
@@ -322,7 +331,7 @@ internal sealed class Meter
                 }
             }
             else if(same&&current!=null&&r.Reset==0&&r.Time<m.Reset)belongs=true;
-            if(belongs)current.Add(r,w);
+            if(belongs)current.Add(r,w,!delayed);
             if(r.Input+r.Output<=0)continue;
             if(same&&(belongs||r.Reset==0)){
                 if(r.Time>=midnight)m.Today.Add(r,w);

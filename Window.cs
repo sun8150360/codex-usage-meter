@@ -12,7 +12,7 @@ using System.Reflection;
 
 [assembly: AssemblyTitle("Codex 周额度")]
 [assembly: AssemblyDescription("本机用量与分任务估算")]
-[assembly: AssemblyVersion("12.0.0.0")]
+[assembly: AssemblyVersion("13.0.0.0")]
 
 internal sealed partial class Dashboard : Form
 {
@@ -789,7 +789,7 @@ internal static class App
 #else
         ApiPrice.Reload();
         bool first;
-        string name="Local\\CodexUsageMeter-v12-"+System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+        string name="Local\\CodexUsageMeter-v13-"+System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
         using(var wake=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,name,out first)){
             if(!first){wake.Set();return;}
             using(var form=new Dashboard(home,false))

@@ -43,13 +43,13 @@ internal static class DesktopTest
         m.Account="synthetic";
         Check(cfg.Message(m,m.Outlook)=="","switching back cannot replay the same warning");
         var current=m.Reset;
-        m.Reset=current.AddDays(1);m.Used=81;
+        m.Snapshot=now.AddDays(1);m.Reset=now.AddDays(8);m.Used=81;
         Check(cfg.Message(m,m.Outlook).Contains("19%"),"newly observed reset permits fresh warnings");
         m.Reset=current;m.Used=96;
         Check(cfg.Message(m,m.Outlook)=="","late previous-cycle snapshot is ignored");
-        m.Reset=current.AddDays(1);m.Used=82;
+        m.Reset=now.AddDays(8);m.Used=82;
         Check(cfg.Message(m,m.Outlook)=="","late snapshot cannot rearm the current 20 percent alert");
-        m.Reset=current;
+        m.Reset=current;m.Snapshot=now;
         foreach(string plan in new[]{"prolite",""}){
             var old=new Desktop.Settings();
             using(var sha=SHA256.Create())
@@ -61,10 +61,35 @@ internal static class DesktopTest
             Check(old.Message(m,m.Outlook).Contains("5%"),"lower warning remains armed after upgrade");
         }
     }
+    static void CheckDelayedSnapshots(DateTime now)
+    {
+        var s=new Desktop.Settings();
+        var data=new List<UsageRow>();
+        var names=new Dictionary<string,string>();
+        long reset=Meter.Unix(now.AddDays(5));
+        int alerts=0;
+        bool stable=true;
+        for(int i=0;i<18;i++){
+            data.Add(new UsageRow{Account="demo",Plan=i%2==0?"test":"",FileId="one",
+                Time=now.AddSeconds(i),Used=i%2==0?90:86,Input=20,Reset=reset+(i%2)*149});
+            var m=Meter.Build(data,names,now.AddSeconds(i),0);
+            if(s.Message(m,m.Outlook)!="")alerts++;
+            stable&=m.Plan=="test"&&m.WeeklyTokens==20*(i+1)&&Meter.Unix(m.Reset)==reset&&m.Used==90;
+        }
+        Check(alerts==1,"out-of-order reset estimates cannot retrigger notifications, got "+alerts);
+        Check(stable,"delayed snapshots count tokens but keep the verified weekly clock and reading");
+        var old=new Desktop.Threshold{Reset=reset+149,Stage=1};
+        Check(!old.Cross(9,Meter.Local(reset),now)&&old.Cross(5,Meter.Local(reset),now.AddMinutes(1)),
+            "late saved clock from an older build is repaired without a duplicate notification");
+        var latest=Meter.Build(data,names,now.AddMinutes(1),0);
+        latest.Used=95;
+        Check(s.Message(latest,latest.Outlook).Contains("5%"),"next lower alert still works after a delayed timestamp");
+    }
     static void Main()
     {
         var now=new DateTime(2026,6,18,15,0,0,DateTimeKind.Local);
         CheckPlanChanges(now);
+        CheckDelayedSnapshots(now);
         var m=new Meter{Account="synthetic-user",Plan="test",Now=now,Reset=now.AddDays(3),Snapshot=now,Used=79};
         var f=new Forecast();
         var s=new Desktop.Settings();

@@ -46,17 +46,27 @@ internal sealed class Desktop : IDisposable
 
     internal sealed class Threshold
     {
-        public long Reset;
+        public long Reset,LastAlert;
         public int Stage;
         public Threshold() {}
-        internal bool Cross(double left, DateTime reset)
+        internal bool Cross(double left, DateTime reset, DateTime snapshot)
         {
             long stamp=Meter.Unix(reset);
-            if(stamp<Reset-90)return false;
-            if(stamp>Reset+90){Reset=stamp;Stage=0;}
             int next=left<=0?4:left<=5?3:left<=10?2:left<=20?1:0;
+            if(stamp<Reset-90){
+                // Migrate a v12 alert that was saved on a late response. Adopt
+                // the current stage once without replaying a dismissed warning.
+                if(LastAlert==0&&Reset-stamp<3600){
+                    Reset=stamp;Stage=Math.Max(Stage,next);LastAlert=Meter.Unix(snapshot);
+                }
+                return false;
+            }
+            if(stamp>Reset+90){
+                if(LastAlert>0&&stamp-604800<LastAlert-90)return false;
+                Reset=stamp;Stage=0;
+            }
             if(next<=Stage)return false;
-            Stage=next;
+            Stage=next;LastAlert=Meter.Unix(snapshot);
             return true;
         }
     }
@@ -67,6 +77,7 @@ internal sealed class Desktop : IDisposable
         public string Scope;
         public Threshold Weekly=new Threshold();
         public Dictionary<string,Threshold> AlertHistory=new Dictionary<string,Threshold>();
+        internal bool Repaired;
         public Settings() {}
         static string Fingerprint(string value)
         {
@@ -104,7 +115,12 @@ internal sealed class Desktop : IDisposable
             if(!Alerts || m==null || f==null || m.Errors!=0)return "";
             bool weekly=m.Valid && !f.WeekStale && m.Snapshot!=DateTime.MinValue;
             if(!weekly)return "";
-            if(!ForAccount(m).Cross(100-m.Used,m.Reset))return "";
+            var tracker=ForAccount(m);
+            long previousAlert=tracker.LastAlert;
+            if(!tracker.Cross(100-m.Used,m.Reset,m.Snapshot)){
+                if(previousAlert!=tracker.LastAlert)Repaired=true;
+                return "";
+            }
             return "周额度剩余 "+m.Remaining+"，"+f.ResetNote(m);
         }
         internal static Settings Read(string file)
@@ -318,6 +334,7 @@ internal sealed class Desktop : IDisposable
             if(old!=null)old.Dispose();
         }
         string message=settings.Message(m,f);
+        if(settings.Repaired){Save();settings.Repaired=false;}
         if(message.Length>0){
             Save();
             tray.ShowBalloonTip(6000,"Codex 额度提醒",message,ToolTipIcon.Warning);
