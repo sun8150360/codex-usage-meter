@@ -131,11 +131,6 @@ internal sealed class Meter
     internal Forecast Outlook=new Forecast();
     internal int CompressedFiles=0,Duplicates=0,CacheHits=0;
     internal bool HasLocal {get{return All.Count>0||Compactions.Count>0;}}
-    internal long LastFiveHours { get {
-        long total=0;
-        for(int i=All.Count-1;i>=0&&All[i].At>Now.AddHours(-5);i--)total+=All[i].Tokens;
-        return total;
-    }}
     internal readonly Dictionary<string,UsageRow> Settings=new Dictionary<string,UsageRow>();
     internal long WeeklyTokens, FullTokens, SampleTokens;
     internal double CacheShare;
@@ -259,12 +254,11 @@ internal sealed class Meter
         SampleTokens=Sample.Sum(t=>t.Tokens);
         if(SampleTokens>0)CacheShare=Sample.Sum(t=>t.Cached)/(double)SampleTokens;
     }
-    private List<UsageRow> snapshotRows;
     internal Meter Advance(DateTime now)
     {
         var copy=(Meter)MemberwiseClone();
         copy.Now=now;
-        copy.Outlook=Forecast.Build(copy,snapshotRows);
+        copy.Outlook=Forecast.Build(copy);
         return copy;
     }
     internal static Meter Build(List<UsageRow> source,Dictionary<string,string> names,DateTime now,int errors,
@@ -278,7 +272,6 @@ internal sealed class Meter
         if(newest==null)return m;
         m.Account=newest.Account;
         var related=rows.Where(r=>String.Equals(m.Account,r.Account,StringComparison.Ordinal)).ToList();
-        m.snapshotRows=related;
         UsageRow last=related.LastOrDefault(HasWeek)??newest;
         m.Plan=String.IsNullOrEmpty(newest.Plan)?last.Plan:newest.Plan;
         m.Start=now.AddDays(-7);
@@ -338,12 +331,12 @@ internal sealed class Meter
             m.All.Add(item);
             if(belongs){m.Events.Add(item);m.WeeklyTokens+=item.Tokens;if(w<=0)m.Unknown++;}
         }
-        if(current==null){m.Outlook=Forecast.Build(m,related);return m;}
+        if(current==null)return m;
         m.Active=current;m.ThisWeek=current.Track;
         if(m.Events.Count>0&&m.Events[0].At<m.Start)m.Start=m.Events[0].At;
         m.Calibrate();
         m.Cycles.Reverse();
-        m.Outlook=Forecast.Build(m,related);
+        m.Outlook=Forecast.Build(m);
         return m;
     }
 }
@@ -478,12 +471,14 @@ internal sealed class SpanData
         Items=AllTime?m.All:(m.Valid?m.Events:m.All).Where(i=>i.At>=Start).ToList();
         Tokens=Items.Sum(i=>i.Tokens);
         Value=Items.Sum(i=>i.Value);Mixed=Items.Any(i=>i.Value<=0);
-        if(Seconds>=60 && m.Calibrated && !Mixed && !AllTime && m.Errors==0)
+        // Forecast the selected range only. Local token totals still work without a fresh quota.
+        if(AllTime || !m.Valid || m.Outlook.WeekStale || Double.IsNaN(m.Outlook.ResetHours) || m.Errors!=0)return;
+        if(Seconds>=60 && m.Calibrated && !Mixed)
             HourlyShare=3600*Value/Seconds/m.Scale;
-        if(m.Valid&&m.Estimate<=0)HoursLeft=0;
-        else if(m.Anchored&&HourlyShare>0){
+        if(m.Estimate<=0)HoursLeft=0;
+        else if((m.Anchored||m.Used%1!=0)&&HourlyShare>0){
             HoursLeft=m.Estimate/HourlyShare;
-            ResetsFirst=HoursLeft>=(m.Reset-m.Now).TotalHours;
+            ResetsFirst=HoursLeft>=m.Outlook.ResetHours;
         }
     }
 }

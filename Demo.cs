@@ -29,7 +29,6 @@ internal static class Demo
                 Effort = id==1?"ultra":id==2?"medium":id==3?"xhigh":new[]{"high","medium","ultra","max"}[i/120%4],
                 Tier = (id == 1 || (id == 0 && (i < 240 || i/60==10 || i/60==11 || i/60==7))) ? "priority" : "default",
                 Time = now.AddSeconds((i - 720) * 10 - 1), Reset = Meter.Unix(now.AddDays(3)),
-                ShortReset=Meter.Unix(now.AddHours(2.5)),ShortUsed=10+i/11,
                 Used = 15+i / 57, Input = input, Cached = input * 9 / 10, Output = rng.Next(80, 500)
             });
         }

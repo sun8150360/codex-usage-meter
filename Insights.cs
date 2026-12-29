@@ -7,13 +7,12 @@ using System.Windows.Forms;
 
 internal sealed partial class Dashboard
 {
-    CostBreakdown rangeCost=new CostBreakdown(), bill=new CostBreakdown();
+    CostBreakdown bill=new CostBreakdown();
     List<Group> rankings=new List<Group>();
     int costPeriod=1,costPage,costLast;
     bool returnToCosts;
     long costCompression;
     string priceNote="";
-    static string Percent(double n){return Double.IsNaN(n)?"—":n.ToString("0.##")+"%";}
     static string Money(CostBreakdown b)
     {
         if(b.MissingCount==0)return ApiPrice.Label(b.Yuan);
@@ -30,7 +29,7 @@ internal sealed partial class Dashboard
     }
     void Navigate(int n)
     {
-        insight=(n==1||n==2||n==3)?n:0;
+        insight=(n==2||n==3)?n:0;
         help=n==4;compare=n==5;comparePage=0;paused=null;
         if(n==2){costPage=0;BuildCosts();}
         Invalidate();
@@ -42,107 +41,42 @@ internal sealed partial class Dashboard
     void Navigation()
     {
         bool narrow=W<580;
-        int unit=narrow?43:51;
-        int x=RightEdge-6*(unit+4)+4;
+        int unit=narrow?43:52;
+        int x=RightEdge-5*(unit+5)-5;
         Logo(Side+1,17);Txt("Codex 周额度",Side+28,8,134,36,narrow?17:19,Ink,true);
-        if(x-Side>205&&m!=null)
-            Txt(m.Now.ToString("HH:mm"),Side+149,10,x-Side-151,31,13,failure==null?Gray:Warn);
-        Btn(insight==1?"返回":"预测",x,11,unit,30,delegate{Navigate(insight==1?0:1);},insight==1);
-        x+=unit+4;
-        Btn(insight==2?"返回":"费用",x,11,unit,30,delegate{Navigate(insight==2?0:2);},insight==2);
-        x+=unit+4;
-        Btn(compare?"返回":"对比",x,11,unit,30,delegate{Navigate(compare?0:5);},compare);
-        x+=unit+4;
+        if(x-Side>242&&m!=null)
+            Txt("更新于 "+m.Now.ToString("HH:mm"),Side+158,10,x-Side-160,31,13,failure==null?Gray:Warn);
+        Btn(insight==2?"返回":"费用",x,11,unit,30,delegate{Navigate(insight==2?0:2);},insight==2,true);
+        x+=unit+5;
+        Btn(compare?"返回":"对比",x,11,unit,30,delegate{Navigate(compare?0:5);},compare,true);
+        x+=unit+5;
         Btn(help?"返回":"说明",x,11,unit,30,delegate{Navigate(help?0:4);},help,true);
-        x+=unit+4;
+        x+=unit+15;
+        Line(x-8,18,x-8,34,Muted);
         Btn("置顶",x,11,unit,30,Pin,TopMost);
-        Btn("小窗",x+unit+4,11,unit,30,Toggle);
+        Btn("小窗",x+unit+5,11,unit,30,Toggle);
         Rule(52);
         if(compare&&(m==null||m.Active==null)){
             Txt("暂时没有周额度快照，仍可查看本机用量和费用",Side,58,Inner,25,13,Warn);
         }
     }
-    string Continuous()
+    string TimeLeft()
     {
-        Forecast f=m.Outlook;
-        if(!m.Valid)return "暂无周记录";
-        if(f.WeekStale)return "快照已旧";
-        if(f.ActiveIdle)return "暂无消耗";
-        return Duration(f.ActiveHours);
+        if(d.AllTime)return "跨周期";
+        if(!m.Valid)return "暂无快照";
+        if(m.Outlook.WeekStale)return "等新记录";
+        if(m.Errors>0)return "记录不全";
+        if(d.HoursLeft==0)return "已用完";
+        if(d.HourlyShare==0)return "暂无消耗";
+        return Duration(d.HoursLeft);
     }
-    string Habit()
-    {
-        var f=m.Outlook;
-        if(!f.HabitReady)return f.WeekStale?"快照已旧":"样本不足";
-        if(!Double.IsNaN(f.HabitHours))return f.HabitHours>=24?(f.HabitHours/24).ToString("0.#")+" 天":Duration(f.HabitHours);
-        return "余 "+Percent(Math.Round(f.ResetRemaining,1));
-    }
-    string FirstLimit()
-    {
-        Forecast f=m.Outlook;
-        if(!f.ShortStale&&f.ShortValid&&f.ShortRemaining<=0)return "5 小时已尽";
-        if(m.Valid&&!f.WeekStale&&m.Estimate<=0)return "周额度已尽";
-        if(f.ShortStale||f.WeekStale||!f.ShortValid||!m.Valid||m.Errors>0)return "待确认";
-        bool shortRisk=!Double.IsNaN(f.ShortHours);
-        bool weekRisk=!Double.IsNaN(f.ActiveHours)&&!f.ActiveResetsFirst;
-        if(shortRisk&&(f.ActiveResetsFirst||f.ActiveIdle||(weekRisk&&f.ShortHours<=f.ActiveHours)))return "5 小时额度";
-        if(weekRisk&&(f.ShortResetsFirst||f.ShortIdle))return "周额度";
-        if(f.ShortResetsFirst&&(f.ActiveResetsFirst||f.ActiveIdle))return "先重置";
-        return "待确认";
-    }
-    void ForecastStrip()
-    {
-        Forecast f=m.Outlook;
-        string[] labels={f.ActiveResetsFirst?"理论值 · 先重置":"按近 1 小时",f.HabitReady&&Double.IsNaN(f.HabitHours)?"按习惯到重置":"按日常习惯","每天可用周额度",f.ShortValid?"预计先耗尽":"距周重置"};
-        string countdown=m.Valid?Duration((m.Reset-m.Now).TotalHours):"—";
-        string[] vals={Continuous(),Habit(),Percent(f.DailyBudget),f.ShortValid?FirstLimit():countdown};
-        int w=Inner/4;
-        bool hover=Hot(Side,163,Inner,56,delegate{Navigate(1);});
-        if(hover)Block(Side-4,165,Inner+8,52,Light,5);
-        for(int j=0;j<4;j++){
-            int x=Side+j*w;
-            if(j>0)Line(x,174,x,209,Muted);
-            int left=x+(j==0?0:9);
-            Txt(labels[j],left-1,167,w-9,21,13,Gray);
-            Txt(vals[j],left-2,187,w-8,27,W<553?16:18,j==3&&vals[j].Contains("已尽")?Warn:Ink,true);
-        }
+    string ResetCountdown(){
+        return m.Valid?Duration(m.Outlook.ResetHours):"—";
     }
     string Fresh(DateTime at)
     {
         if(at==DateTime.MinValue)return "无记录";
         return at.ToString(at.Date==m.Now.Date?"HH:mm":"MM/dd HH:mm");
-    }
-    string ResetLine(DateTime at)
-    {
-        if(at==DateTime.MinValue)return "等待记录";
-        TimeSpan left=at-m.Now;
-        if(left.TotalSeconds<=0)return "已过重置时间";
-        return at.ToString("M/d HH:mm")+" 重置  ·  还剩 "+(left.Days>0?left.Days+" 天 ":"")+left.Hours+" 时 "+left.Minutes+" 分";
-    }
-    void ForecastPage()
-    {
-        var f=m.Outlook;
-        int step=Math.Min(110,(H-152)/5);
-        int y=112;
-        Txt("额度预测",Side-1,62,175,35,20,Ink,true);
-        Btn("数据状态",RightEdge-90,65,90,29,delegate{Navigate(3);});
-        string primary=Continuous();
-        if(f.ActiveResetsFirst)primary="重置在先，理论可用 "+Duration(f.ActiveHours);
-        string shortResult=!f.ShortValid?"暂无有效快照":f.ShortStale?"快照已旧":f.ShortResetsFirst?"先重置":
-             f.ShortIdle?"暂无消耗":Double.IsNaN(f.ShortHours)?"变化不足，暂不推算":Duration(f.ShortHours);
-        string habit=f.HabitReady?(Double.IsNaN(f.HabitHours)?"到重置时预计剩 "+Percent(f.ResetRemaining):"约 "+Duration(f.HabitHours)+" 后耗尽"):
-            f.WeekStale?"等待更新":!m.Calibrated?"等待额度校准":"样本不足";
-        ForecastLine(y,step,"按近 1 小时连续使用",primary,
-            "周额度每小时消耗 "+Percent(f.HourlyShare)+"   ·   "+ResetLine(m.Reset));
-        ForecastLine(y+step,step,"按日常习惯使用",habit,
-            "近 14 天中有 "+f.HabitDays+" 个有效使用日，至少需 3 天。按各时段平均消耗推算。");
-        ForecastLine(y+2*step,step,"到重置前每天可用的周额度",Percent(f.DailyBudget),
-            "剩余额度按剩余天数分配。不到一天时，预算等于当前余量。");
-        ForecastLine(y+3*step,step,"5 小时额度剩余 "+Percent(f.ShortRemaining),shortResult,
-            f.ShortValid?ResetLine(f.ShortReset)+"   ·   记录于 "+Fresh(f.ShortSnapshot):"当前日志无有效 5 小时额度，主页只显示本机近 5 小时用量。");
-        ForecastLine(y+4*step,step,"预计先耗尽",f.ShortValid?FirstLimit():"无法比较",
-            "按近期消耗比较两档额度。5 小时预测至少需 3 次读数，跨度满 10 分钟。");
-        Foot();
     }
     void ForecastLine(int y,int h,string label,string value,string sub)
     {
@@ -158,7 +92,7 @@ internal sealed partial class Dashboard
         Btn("重新读取",RightEdge-166,66,86,30,Fetch);
         Btn("返回",RightEdge-73,66,73,30,delegate{Navigate(0);});
         ForecastLine(112,gap,"最近成功扫描",Fresh(m.Now),
-            (failure!=null?"扫描失败，保留上次读数。":"")+"周额度记录 "+Fresh(m.Snapshot)+"   ·   5 小时额度记录 "+Fresh(m.Outlook.ShortSnapshot));
+            (failure!=null?"扫描失败，保留上次读数。":"")+"上次周额度快照  "+Fresh(m.Snapshot));
         ForecastLine(112+gap,gap,"历史与归档",m.CompressedFiles+" 份压缩文件",
             "扫描错误 "+m.Errors+" 项   ·   跳过重复 "+m.Duplicates+" 条   ·   加载缓存 "+m.CacheHits+" 份");
         ForecastLine(112+2*gap,gap,"累计普通用量",Meter.Units(m.All.Sum(r=>r.Tokens))+" Token",

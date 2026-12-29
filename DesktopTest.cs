@@ -17,7 +17,7 @@ internal static class DesktopTest
     {
         var now=new DateTime(2026,6,18,15,0,0,DateTimeKind.Local);
         var m=new Meter{Account="synthetic-user",Plan="test",Now=now,Reset=now.AddDays(3),Snapshot=now,Used=79};
-        var f=new Forecast{ShortValid=true,ShortSnapshot=now,ShortReset=now.AddHours(3),ShortRemaining=21};
+        var f=new Forecast();
         var s=new Desktop.Settings();
         Check(s.Alerts && s.Message(m,f)=="","alerts default on without premature notification");
         m.Used=80;
@@ -25,11 +25,8 @@ internal static class DesktopTest
         m.Used=83;
         m.Reset=m.Reset.AddSeconds(1);
         Check(s.Message(m,f)=="","ignore timestamp jitter");
-        f.ShortRemaining=18;
-        Check(s.Message(m,f).Contains("5 小时")&&s.Message(m,f)=="","independent short window");
-        f.ShortRemaining=9;m.Used=90;
-        string pair=s.Message(m,f);
-        Check(pair.Contains("9%")&&pair.Contains("10%")&&s.Message(m,f)=="","coalesce simultaneous warnings");
+        m.Used=90;
+        Check(s.Message(m,f).Contains("10%")&&s.Message(m,f)=="","weekly 10 percent once");
         m.Used=98;m.Errors=1;
         Check(s.Message(m,f)=="","read failure suppresses alerts");
         m.Errors=0;f.WeekStale=true;
@@ -38,20 +35,18 @@ internal static class DesktopTest
         Check(s.Message(m,f)=="","disabled warnings silent");
         s.Alerts=true;
         Check(s.Message(m,f).Contains("2%")&&s.Message(m,f)=="","crossing several points emits one current reading");
-        m.Used=95;f.ShortStale=true;f.ShortRemaining=4;
-        Check(s.Message(m,f)=="","rebound and stale short reading suppressed");
+        m.Used=95;
+        Check(s.Message(m,f)=="","rebound suppressed");
         m.Used=100;
         Check(s.Message(m,f).Contains("0%")&&s.Message(m,f)=="","exhaustion once");
         m.Reset=m.Reset.AddDays(7);m.Used=81;
         Check(s.Message(m,f).Contains("19%"),"weekly reset re-arms warnings");
-        f.ShortStale=false;f.ShortReset=f.ShortReset.AddHours(5);f.ShortRemaining=15;
-        Check(s.Message(m,f).Contains("15%"),"short reset re-arms warnings");
         m.Account="other-synthetic-user";
         Check(s.Message(m,f).Contains("19%"),"different account tracks separate thresholds");
         m.Errors=1;f.WeekStale=true;
         string hint=Desktop.Hint(m,f);
-        Check(hint.Contains("19%")&&hint.Contains("15%")&&hint.Contains("旧")&&hint.Contains("异常")&&hint.Length<=63,
-              "tooltip includes both quotas and freshness");
+        Check(hint.Contains("19%")&&hint.Contains("重置")&&hint.Contains("旧")&&hint.Contains("异常")&&hint.Length<=63,
+              "tooltip includes weekly quota, reset and freshness");
         m.Errors=0;f.WeekStale=false;
 
         var box=Desktop.Placement.From(new Rectangle(-3000,3400,700,600),96);

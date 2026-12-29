@@ -7,7 +7,7 @@ class IncrementTest {
     static int n=0;
     static string Row(string type,string p) { return "{\"timestamp\":\""+stamp+"\",\"type\":\""+type+"\",\"ordinal\":"+(n++)+",\"payload\":{"+p+"}}\n"; }
     static string Count(long t,long last,int remain,string bucket="codex"){
-        return Row("event_msg", "\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":"+t+",\"cached_input_tokens\":"+(t/2)+",\"output_tokens\":"+t+"},\"last_token_usage\":{\"input_tokens\":"+last+",\"cached_input_tokens\":"+(last/2)+",\"output_tokens\":"+last+"}},\"rate_limits\":{\"limit_id\":\""+bucket+"\",\"primary\":{\"window_minutes\":300,\"used_percent\":1},\"secondary\":{\"window_minutes\":10080,\"used_percent\":"+remain+",\"resets_at\":"+DateTimeOffset.UtcNow.AddDays(4).ToUnixTimeSeconds()+"}}");}
+        return Row("event_msg", "\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":"+t+",\"cached_input_tokens\":"+(t/2)+",\"output_tokens\":"+t+"},\"last_token_usage\":{\"input_tokens\":"+last+",\"cached_input_tokens\":"+(last/2)+",\"output_tokens\":"+last+"}},\"rate_limits\":{\"limit_id\":\""+bucket+"\",\"secondary\":{\"window_minutes\":10080,\"used_percent\":"+remain+",\"resets_at\":"+DateTimeOffset.UtcNow.AddDays(4).ToUnixTimeSeconds()+"}}");}
     static void Confirm(bool cond, string why){if(!cond)throw new Exception("FAILED "+why);Console.WriteLine("OK "+why);}
     static void ZstdFixture(string path,string text){
         // A single-segment Zstandard frame containing one raw block.
@@ -41,7 +41,7 @@ class IncrementTest {
         var rows=reader.Scan();
         Confirm(reader.Errors==0&&reader.CompressedFiles==2&&reader.DuplicateCount==1,"dedupe plain + Zstandard archive across renamed paths");
         Confirm(rows.Count==2&&rows.Sum(x=>x.Input)==13,"same session continuation shard preserved");
-        Confirm(rows.All(x=>x.ShortUsed==1&&x.Used>=4),"separate 5h and weekly windows");
+        Confirm(rows.All(x=>x.Used>=4&&x.Reset>0),"weekly windows retained after merging");
         reader=new UsageReader(root,cache);rows=reader.Scan();
         Confirm(reader.CacheHits==3&&rows.Sum(x=>x.Input)==13,"encrypted cache reload");
         Confirm(Directory.GetFiles(cache,"*.bin").All(f=>!Encoding.UTF8.GetString(File.ReadAllBytes(f)).Contains("fake-account-for-cache-review")),"no plaintext account in cache");
@@ -103,8 +103,13 @@ class IncrementTest {
         File.AppendAllText(p,Raw("included",7)+Row("compacted","\"message\":\"\"")+Count(17,7,3));
         v=r.Scan();
         Confirm(v.Count(x=>x.Compaction)==1&&v.Where(x=>!x.Compaction).Sum(x=>x.Input)==17,"counted compression excluded from extras");
-        File.AppendAllText(p,Row("event_msg","\"type\":\"token_count\",\"rate_limits\":{\"secondary\":{\"window_minutes\":300,\"used_percent\":32.5,\"resets_at\":1700000000}}"));
-        v=r.Scan();Confirm(v.Last().ShortUsed==32.5&&v.Last().ShortReset==1700000000&&v.Last().Used<0,"short-only secondary snapshot");
+        int before=v.Count;
+        File.AppendAllText(p,Row("event_msg","\"type\":\"token_count\",\"rate_limits\":{\"secondary\":{\"window_minutes\":60,\"used_percent\":32.5,\"resets_at\":1700000000}}"));
+        Confirm(r.Scan().Count==before,"unrelated quota-only snapshots ignored");
+        File.AppendAllText(p,Row("event_msg","\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":21,\"output_tokens\":9}}"));
+        v=r.Scan();Confirm(v.Count==before+1&&v.Last().Used<0&&v.Last().Input+v.Last().Output==30,"local tokens without quota snapshot");
+        File.AppendAllText(p,Row("event_msg","\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"window_minutes\":10080,\"used_percent\":32.5,\"resets_at\":1700000000}}"));
+        v=r.Scan();Confirm(v.Last().Used==32.5&&v.Last().Reset==1700000000,"weekly primary snapshot");
         ArchiveTests();
     }
 }

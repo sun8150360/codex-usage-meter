@@ -63,24 +63,21 @@ internal sealed class Desktop : IDisposable
         public Placement Normal, Small;
         public bool Pinned, Compact, Alerts=true;
         public string Scope;
-        public Threshold Weekly=new Threshold(), Short=new Threshold();
+        public Threshold Weekly=new Threshold();
         public Settings() {}
         // Use official readings rather than inferred decimals for low-quota alerts.
         internal string Message(Meter m, Forecast f)
         {
             if(!Alerts || m==null || f==null || m.Errors!=0)return "";
             bool weekly=m.Valid && !f.WeekStale && m.Snapshot!=DateTime.MinValue;
-            bool hourly=f.ShortValid && !f.ShortStale && f.ShortSnapshot!=DateTime.MinValue;
-            if(!weekly && !hourly)return "";
+            if(!weekly)return "";
             string key;
             using(var hash=SHA256.Create())
                 key=Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(m.Account+"\n"+m.Plan)));
-            if(Scope!=key){Scope=key;Weekly=new Threshold();Short=new Threshold();}
+            if(Scope!=key){Scope=key;Weekly=new Threshold();}
             string result="";
             if(weekly && Weekly.Cross(100-m.Used,m.Reset))
                 result="周额度剩余 "+m.Remaining+"，"+m.Reset.ToString("MM/dd HH:mm")+" 重置";
-            if(hourly && Short.Cross(f.ShortRemaining,f.ShortReset))
-                result+=(result.Length==0?"":"\n")+"5 小时额度剩余 "+f.ShortRemaining.ToString("0.##")+"%，"+f.ShortReset.ToString("HH:mm")+" 重置";
             return result;
         }
         internal static Settings Read(string file)
@@ -89,7 +86,7 @@ internal sealed class Desktop : IDisposable
                 var fi=new FileInfo(file);
                 if(fi.Exists && fi.Length<16384 && (fi.Attributes&FileAttributes.ReparsePoint)==0){
                     var s=new JavaScriptSerializer().Deserialize<Settings>(File.ReadAllText(file));
-                    if(s!=null&&s.Weekly!=null&&s.Short!=null)return s;
+                    if(s!=null&&s.Weekly!=null)return s;
                 }
             }catch(Exception){ /* Missing or damaged preferences must not block startup. */ }
             return new Settings();
@@ -113,6 +110,9 @@ internal sealed class Desktop : IDisposable
         originalIcon=form.Icon;
         string appData=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         path=appData.Length==0?null:Path.Combine(appData,"CodexUsageMeter","desktop-v1.json");
+#if TRAY_TEST
+        path=null; // Never read or replace the user's actual desktop preferences in the smoke test.
+#endif
         settings=Settings.Read(path);
         menu=new ContextMenuStrip();
         menu.Items.Add("打开主窗口",null,delegate{ShowWindow();this.restoreFull();});
@@ -188,11 +188,45 @@ internal sealed class Desktop : IDisposable
                 Apply(Placement.From(form.Bounds,Dpi()));
         });}catch(InvalidOperationException){}
     }
+    [StructLayout(LayoutKind.Sequential)]
+    struct BoundsRect{ public int Left,Top,Right,Bottom; }
+    [DllImport("user32.dll")]static extern bool GetWindowRect(IntPtr h,out BoundsRect bounds);
+    [DllImport("user32.dll")]static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")]static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
+    [DllImport("user32.dll",EntryPoint="ShowWindow")]static extern bool ShowNative(IntPtr h,int command);
+    int restoreVersion;
     void Resized(object sender,EventArgs e)
     {
-        if(disposed)return;
-        if(form.WindowState==FormWindowState.Minimized)HideToTray();
-        else maximized=form.WindowState==FormWindowState.Maximized;
+        if(disposed||restoring)return;
+        if(form.WindowState!=FormWindowState.Minimized){
+            maximized=form.WindowState==FormWindowState.Maximized;
+            return;
+        }
+        // Let WM_SIZE finish before hiding a window minimized by the shell.
+        int version=restoreVersion;
+        form.BeginInvoke((Action)delegate{
+            if(!disposed&&version==restoreVersion&&form.WindowState==FormWindowState.Minimized)HideToTray();
+        });
+    }
+    void EnsureOnScreen()
+    {
+        if(disposed||form.IsDisposed||!form.Visible||!form.IsHandleCreated)return;
+        BoundsRect r;
+        if(!GetWindowRect(form.Handle,out r))return;
+        var caption=new Rectangle(r.Left,r.Top,r.Right-r.Left,32);
+        foreach(var screen in Screen.AllScreens){
+            var overlap=Rectangle.Intersect(screen.WorkingArea,caption);
+            if(overlap.Width>=100&&overlap.Height>=15)return;
+        }
+        // Windows can report a normal, visible HWND still parked at (-32000,-32000).
+        var p=compact?settings.Small:settings.Normal;
+        if(p==null){
+            var area=Screen.PrimaryScreen.WorkingArea;
+            int w=Math.Max(form.MinimumSize.Width,form.Width),h=Math.Max(form.MinimumSize.Height,form.Height);
+            p=Placement.From(new Rectangle(area.Left+(area.Width-w)/2,area.Top+(area.Height-h)/2,w,h),Dpi());
+        }
+        Rectangle target=p.Fit(Screen.FromPoint(new Point(p.X,p.Y)).WorkingArea,form.MinimumSize,Dpi());
+        SetWindowPos(form.Handle,IntPtr.Zero,target.X,target.Y,target.Width,target.Height,0x14);
     }
     public void HideToTray()
     {
@@ -201,10 +235,19 @@ internal sealed class Desktop : IDisposable
     public void ShowWindow()
     {
         if(disposed||form.IsDisposed)return;
-        bool max=maximized;
-        if(form.WindowState==FormWindowState.Minimized)
-            form.WindowState=max?FormWindowState.Maximized:FormWindowState.Normal;
-        if(!form.Visible)form.Show();
+        bool max=maximized||form.WindowState==FormWindowState.Maximized;
+        int version=++restoreVersion;
+        restoring=true;
+        try{
+            if(!form.Visible)form.Show();
+            if(IsIconic(form.Handle)||form.WindowState==FormWindowState.Minimized)ShowNative(form.Handle,9);
+            if(form.WindowState==FormWindowState.Minimized)form.WindowState=FormWindowState.Normal;
+            EnsureOnScreen();
+            if(max)form.WindowState=FormWindowState.Maximized;
+        }finally{restoring=false;}
+        form.BeginInvoke((Action)delegate{
+            if(version==restoreVersion&&!disposed&&form.WindowState!=FormWindowState.Minimized)EnsureOnScreen();
+        });
         form.BringToFront();
         form.Activate();
     }
@@ -230,8 +273,7 @@ internal sealed class Desktop : IDisposable
     {
         if(m==null || f==null)return "Codex 周额度 · 暂无记录";
         string week=m.Valid?m.Remaining+(f.WeekStale?"（旧）":""):"—";
-        string shortText=f.ShortValid?f.ShortRemaining.ToString("0.##")+"%"+(f.ShortStale?"（旧）":""):"—";
-        return "Codex 周剩余 "+week+" · 5 小时剩余 "+shortText+(m.Errors>0?" · 读取异常":"");
+        return "Codex 周剩余 "+week+(m.Valid?" · "+m.Reset.ToString("M/d HH:mm")+" 重置":"")+(m.Errors>0?" · 读取异常":"");
     }
     public void Update(Meter m, Forecast f, bool compact)
     {

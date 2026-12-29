@@ -112,8 +112,8 @@ public class LiveTest {
          Assert(Get(form,"selected")==null,"back from history");
          t.GetField("turns",A).SetValue(form,true);Run("Rebuild");
          Assert(CurrentSpeed()=="本轮：标准","past turn retains its actual speed");
-         Run("Navigate",1);PaintTest();
-         Assert((int)Get(form,"insight")==1,"open predictions");
+         Run("Window",30);PaintTest();
+         Assert((string)RunValue("TimeLeft")!="待估算","selected-range duration visible");
          Run("Navigate",2);PaintTest();
          foreach(int idx in new[]{0,1,2,3}){
              Run("SelectPeriod",idx);PaintTest();

@@ -1,4 +1,4 @@
-param([switch]$Test, [switch]$Preview)
+param([switch]$Test, [switch]$Preview, [switch]$TrayTest)
 
 $ErrorActionPreference = 'Stop'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -38,6 +38,10 @@ try {
         Invoke-CheckedProgram .\DesktopTest.exe
         Invoke-Compiler /out:LiveTest.exe ..\LiveTest.cs
         Invoke-CheckedProgram .\LiveTest.exe
+    }
+    if ($TrayTest) {
+        Invoke-Compiler /define:TRAY_TEST /main:TrayRestoreTest /out:TrayRestoreTest.exe @ui ..\TrayRestoreTest.cs
+        Invoke-CheckedProgram .\TrayRestoreTest.exe
     }
     if ($Preview) {
         Invoke-Compiler /define:PREVIEW /out:Preview.exe @ui ..\Demo.cs

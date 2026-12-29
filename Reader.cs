@@ -16,8 +16,6 @@ public sealed class UsageRow
     public long Input, Cached, CacheWrite, Output;
     public long Reset;
     public double Used = -1;
-    public long ShortReset;
-    public double ShortUsed = -1;
     public bool Compaction;
     internal string EventId, Response;
 }
@@ -204,7 +202,7 @@ public sealed class UsageReader
 
     // A cache entry is disposable. Never save the source JSON, titles, prompts or tokens
     // used for authentication. DPAPI binds the metadata and counters to this Windows user.
-    private const int CacheVersion = 2;
+    private const int CacheVersion = 3;
     private const int MaxCache = 32 * 1024 * 1024;
     private string CacheFile(string path)
     {
@@ -224,7 +222,7 @@ public sealed class UsageReader
         w.Write(row.Turn ?? ""); w.Write(row.Model ?? ""); w.Write(row.Plan ?? "");
         w.Write(row.Tier ?? ""); w.Write(row.Effort ?? "");
         w.Write(row.Input); w.Write(row.Cached); w.Write(row.CacheWrite); w.Write(row.Output);
-        w.Write(row.Reset); w.Write(row.Used); w.Write(row.ShortReset); w.Write(row.ShortUsed);
+        w.Write(row.Reset); w.Write(row.Used);
         w.Write(row.Compaction); w.Write(row.EventId ?? ""); w.Write(row.Response ?? "");
     }
 
@@ -234,7 +232,7 @@ public sealed class UsageReader
             FileId=c.Id, ParentId=c.Parent, Account=c.Account, Time=DateTime.FromBinary(r.ReadInt64()),
             Turn=r.ReadString(), Model=r.ReadString(), Plan=r.ReadString(), Tier=r.ReadString(), Effort=r.ReadString(),
             Input=r.ReadInt64(), Cached=r.ReadInt64(), CacheWrite=r.ReadInt64(), Output=r.ReadInt64(),
-            Reset=r.ReadInt64(), Used=r.ReadDouble(), ShortReset=r.ReadInt64(), ShortUsed=r.ReadDouble(),
+            Reset=r.ReadInt64(), Used=r.ReadDouble(),
             Compaction=r.ReadBoolean(), EventId=r.ReadString(), Response=r.ReadString()
         };
     }
@@ -659,8 +657,8 @@ public sealed class UsageReader
             sample.CacheWrite = Math.Min(sample.Input-sample.Cached, Math.Max(0, written));
             sample.Output = Math.Max(0, output);
         }
-        ReadLimit(sample, Sub(limits, "primary"));
-        ReadLimit(sample, Sub(limits, "secondary"));
+        ReadWeeklyLimit(sample, Sub(limits, "primary"));
+        ReadWeeklyLimit(sample, Sub(limits, "secondary"));
         string response = Text(p, "response_id");
         if (response.Length == 0) response = Text(info, "response_id");
         if (raw != null && (sample.Input > 0 || sample.Output > 0) &&
@@ -683,21 +681,19 @@ public sealed class UsageReader
         else
         {
             sample.EventId = String.Format(CultureInfo.InvariantCulture, "e:{0}:{1}:{2}:{3}:{4}:{5}:{6}:{7}",
-                time.Ticks, ordinal, c.Input, c.Output, input, output, sample.Used, sample.ShortUsed);
+                time.Ticks, ordinal, c.Input, c.Output, input, output, sample.Used, sample.Reset);
         }
-        if (sample.Used >= 0 || sample.ShortUsed >= 0 || sample.Input > 0 || sample.Output > 0) c.Rows.Add(sample);
+        if (sample.Used >= 0 || sample.Input > 0 || sample.Output > 0) c.Rows.Add(sample);
     }
 
-    private static void ReadLimit(UsageRow sample, Map limit)
+    private static void ReadWeeklyLimit(UsageRow sample, Map limit)
     {
-        long minutes = Number(limit, "window_minutes");
-        if (minutes != 10080 && minutes != 300) return;
+        if (Number(limit, "window_minutes") != 10080) return;
         double used;
         if (!Double.TryParse(Text(limit, "used_percent"), NumberStyles.Float, CultureInfo.InvariantCulture,
             out used) || !(used >= 0 && used <= 100)) return;
-        long reset = Number(limit, "resets_at");
-        if (minutes == 300) { sample.ShortUsed = used; sample.ShortReset = reset; }
-        else { sample.Used = used; sample.Reset = reset; }
+        sample.Used = used;
+        sample.Reset = Number(limit, "resets_at");
     }
 
     private static Map Decode(JavaScriptSerializer json, string line)
