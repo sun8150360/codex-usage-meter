@@ -136,6 +136,20 @@ public class EngineTest {
     quote.Model="unpriced";
     Is(!Group.Build(B(new List<UsageRow>{quote,E(-2,12,100000,"b")}),false,0).Single().Yuan.HasValue,"unsupported item suppresses misleading partial price");
     Is(ApiPrice.Label(.0001m)=="<¥0.01"&&ApiPrice.Label(1234.56m)=="约 ¥1,234.56","yuan display");
+    var ordinary=E(-10,20,100000);
+    var compression=E(-1,20,55000);compression.Compaction=true;
+    var scoped=B(new List<UsageRow>{ordinary,compression});
+    Is(scoped.Compactions.Count==1&&scoped.WeeklyTokens==100000&&scoped.All.Count==1,"separate compaction from pricing and weekly calibration");
+    var second=E(-1,20,100010);second.Account="new";second.Reset=0;second.Used=-1;
+    scoped=B(new List<UsageRow>{ordinary,second});
+    Is(!scoped.Valid&&scoped.All.Sum(i=>i.Tokens)==100010&&scoped.Account=="new","new account does not inherit a previous weekly reading");
+    Is(new SpanData(scoped,0,null).Start==now.AddDays(-7),"fallback rolling week");
+    scoped=B(new List<UsageRow>{ordinary});
+    var pulse=scoped.Advance(now.AddSeconds(5));
+    Is(pulse.Now>scoped.Now&&pulse.All==scoped.All,"immutable rows reused on quiet refresh");
+    var unpriced=E(-5,20,500);unpriced.Model="not-priced";
+    var breakdown=Group.Build(B(new List<UsageRow>{ordinary,unpriced}),false,0).Single().Cost;
+    Is(breakdown.Yuan>0&&breakdown.MissingTokens==500&&breakdown.PricedCount==1,"partial quote shows known value and missing tokens");
     Console.WriteLine("TOTAL "+n);
  }
 }

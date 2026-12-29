@@ -3,6 +3,11 @@
 *.pdb
 *.lnk
 *.jsonl
+*.jsonl.zst
+*.nupkg
+*.bin
+prices.txt
+desktop-v1.json
 *.log
 *.ico
 *.user

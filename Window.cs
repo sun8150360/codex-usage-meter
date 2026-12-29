@@ -12,11 +12,11 @@ using System.Reflection;
 
 [assembly: AssemblyTitle("Codex 周额度")]
 [assembly: AssemblyDescription("本机用量与分任务估算")]
-[assembly: AssemblyVersion("8.0.0.0")]
+[assembly: AssemblyVersion("9.0.0.0")]
 
-internal sealed class Dashboard : Form
+internal sealed partial class Dashboard : Form
 {
-    const int BaseWidth=604,BaseHeight=728,CompactW=408,CompactH=188;
+    const int BaseWidth=658,BaseHeight=790,CompactW=428,CompactH=202;
     int W=BaseWidth,H=BaseHeight,PageSize=4,taskY=438,rowH=48;
     float dpi=1;
     Size largeSize,miniSize;
@@ -31,6 +31,16 @@ internal sealed class Dashboard : Form
         Teal=Color.FromArgb(0,109,96), Muted=Color.FromArgb(215,223,222),
         Tint=Color.FromArgb(231,245,241), Light=Color.FromArgb(244,246,246), Warn=Color.FromArgb(154,79,13);
     readonly UsageReader reader;
+    Desktop desktop;
+    List<UsageRow> previousRows,previousSettings;
+    Dictionary<string,string> previousTitles;
+    bool reusable,groupTurns;
+    int groupSort;
+    List<Reading> groupData;
+    ApiPrice.Table groupPrice;
+    DateTime rebuiltAt;
+    int insight;
+    int Extra {get{return H>=634?58:0;}}
     readonly Timer timer=new Timer{Interval=1500};
     bool busy,small,help,turns,compare;
     int sort;
@@ -114,7 +124,7 @@ internal sealed class Dashboard : Form
 
     internal Dashboard(string home,bool testing)
     {
-        reader=new UsageReader(home);
+        reader=testing?new UsageReader(home,null):new UsageReader(home);
         AutoScaleMode=AutoScaleMode.None;
         Text="Codex 周额度";
         Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -128,7 +138,11 @@ internal sealed class Dashboard : Form
             try{dpi=Math.Max(1,GetDpiForWindow(Handle)/96f);}
             catch(EntryPointNotFoundException){using(var gg=CreateGraphics())dpi=gg.DpiX/96f;}
             FitWindow(true);
-            Shown+=delegate{Fetch();timer.Start();};
+            Shown+=delegate{
+                desktop=new Desktop(this,delegate{if(small)Toggle();selected=null;returnToCosts=false;Navigate(0);},Toggle,delegate{if(small)Toggle();Navigate(2);});
+                desktop.RestoreBounds();
+                Fetch();timer.Start();
+            };
             timer.Tick+=delegate{Fetch();};
         }
     }
@@ -164,7 +178,7 @@ internal sealed class Dashboard : Form
         factor=Math.Max(.25f,Math.Min(device*zoom,fit));
         W=(int)Math.Round(size.Width/factor);H=(int)Math.Round(size.Height/factor);
         if(!small){
-            taskY=Math.Min(H-160,Math.Max(390,438+(int)((H-BaseHeight)*.36)));
+            taskY=Math.Min(H-160,Math.Max(390+Extra,438+Extra+(int)((H-BaseHeight)*.36)));
             int room=H-taskY-98;
             PageSize=Math.Max(1,room/46);
             rowH=Math.Min(56,room/PageSize);
@@ -205,9 +219,10 @@ internal sealed class Dashboard : Form
         bool maxed=WindowState==FormWindowState.Maximized;
         if(maxed)WindowState=FormWindowState.Normal;
         if(!small){wasMax=maxed;largeSize=ClientSize;}else miniSize=ClientSize;
-        small=!small;help=false;compare=false;paused=null;
+        small=!small;help=false;compare=false;paused=null;insight=0;
         FitWindow(false);changing=false;
         if(!small&&wasMax)WindowState=FormWindowState.Maximized;
+        if(desktop!=null)desktop.SetCompact(small);
         Invalidate();
     }
     void Pin(){TopMost=!TopMost;Invalidate();}
@@ -216,9 +231,19 @@ internal sealed class Dashboard : Form
     void ClampPage(){if(d!=null)page=Math.Min(page,Math.Max(0,(groups.Count-1)/PageSize));}
     void Rebuild()
     {
-        if(m!=null && m.Valid){
+        if(m!=null && (m.Valid||m.HasLocal||m.Outlook.ShortValid)){
             d=new SpanData(m,period,marked);
-            groups=Group.Build(m,turns,sort);
+            bool changed=groupData!=m.All||groupPrice!=ApiPrice.Current||rebuiltAt.Date!=m.Now.Date;
+            rangeCost=CostBreakdown.Sum(d.Items);
+            if(changed||groupTurns!=turns||groupSort!=sort){
+                groups=Group.Build(m,turns,sort);
+                groupTurns=turns;groupSort=sort;groupData=m.All;groupPrice=ApiPrice.Current;
+            }else{
+                foreach(var group in groups)group.UpdateSpeed(m.Now);
+                if(sort==1)groups=groups.OrderByDescending(g=>g.Recent).ThenByDescending(g=>g.Last).ToList();
+            }
+            rebuiltAt=m.Now;
+            if(insight==2&&(changed||costPeriod==1&&!m.Valid))BuildCosts();
             chart=new TrendSeries(d,m.Now,marked.HasValue?0:period);
             ClampPage();
             if(selected!=null&&!groups.Any(x=>x.Id==selected))selected=null;
@@ -232,28 +257,40 @@ internal sealed class Dashboard : Form
         try{
             var data=await Task.Run(delegate{
                 var rows=reader.Scan();
-                return Meter.Build(rows,reader.Titles,DateTime.Now,reader.Errors,reader.LatestSettings);
+                var now=DateTime.Now;
+                // Published rows are immutable. New settings or a changed title also invalidate the view.
+                bool reuse=reusable&&m!=null&&m.HasLocal&&m.Errors==reader.Errors&&now>=m.Now&&
+                    now.Minute==m.Now.Minute&&now-m.Now<TimeSpan.FromMinutes(1)&&
+                    m.Valid==(m.Reset>now&&m.Used>=0)&&reader.Titles==previousTitles&&
+                    previousRows.SequenceEqual(rows)&&previousSettings.SequenceEqual(reader.LatestSettings);
+                var built=reuse?m.Advance(now):Meter.Build(rows,reader.Titles,now,reader.Errors,reader.LatestSettings);
+                previousRows=rows;previousSettings=reader.LatestSettings;previousTitles=reader.Titles;
+                reusable=rows.Count>0&&!rows.Any(r=>r.Time>now);
+                built.CompressedFiles=reader.CompressedFiles;built.CacheHits=reader.CacheHits;built.Duplicates=reader.DuplicateCount;
+                return built;
             });
             if(IsDisposed)return;
-            if(m!=null && m.Valid && (Math.Abs((m.Reset-data.Reset).TotalSeconds)>90||m.Account!=data.Account||m.Plan!=data.Plan)){
+            if(m!=null && (Math.Abs((m.Reset-data.Reset).TotalSeconds)>90||m.Account!=data.Account||m.Plan!=data.Plan)){
                 marked=null;selected=null;page=0;paused=null;
             }
+            if(data.Errors>0&&!data.HasLocal&&m!=null&&m.HasLocal){failure="scan";reusable=false;if(desktop!=null)desktop.Update(null,null,small);Invalidate();return;}
             m=data;failure=null;
-            Text=(m.Valid?(m.Anchored?"约 ":"")+m.Display+"  ·  ":"")+"Codex 周额度";
+            Text=(m.Valid?(m.Outlook.WeekStale?"上次 ":m.Anchored?"约 ":"")+m.Display+"  ·  ":"")+"Codex 周额度";
             Rebuild();
-        }catch(Exception e){failure=e.GetType().Name; Invalidate();}
+            if(desktop!=null)desktop.Update(m,m.Outlook,small);
+        }catch(Exception e){failure=e.GetType().Name;if(desktop!=null)desktop.Update(null,null,small); Invalidate();}
         finally{busy=false;}
     }
     protected override void Dispose(bool disposing)
     {
-        if(disposing){timer.Dispose();foreach(var f in fonts.Values)f.Dispose();}
+        if(disposing){timer.Dispose();if(desktop!=null){desktop.Dispose();desktop=null;}foreach(var f in fonts.Values)f.Dispose();}
         base.Dispose(disposing);
     }
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
         mouse=new PointF(e.X/factor,e.Y/factor);
-        if(!small&&!help&&!compare&&selected==null&&InPlot())paused=paused??chart;else paused=null;
+        if(!small&&!help&&!compare&&insight==0&&selected==null&&InPlot())paused=paused??chart;else paused=null;
         Cursor=hits.Any(z=>z.Box.Contains(mouse))?Cursors.Hand:Cursors.Default;
         Invalidate();
     }
@@ -268,16 +305,17 @@ internal sealed class Dashboard : Form
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
-        if(compare&&m!=null){comparePage=Math.Max(0,Math.Min(comparePage-Math.Sign(e.Delta),LastHistoryPage()));Invalidate();return;}
+        if(insight!=0){if(insight==2)costPage=Math.Max(0,Math.Min(costPage-Math.Sign(e.Delta),costLast));Invalidate();return;}
+        if(compare&&m!=null&&m.Active!=null){comparePage=Math.Max(0,Math.Min(comparePage-Math.Sign(e.Delta),LastHistoryPage()));Invalidate();return;}
         if(!small&&!help&&selected!=null){modePage=Math.Max(0,Math.Min(modePage-Math.Sign(e.Delta),modeLast));Invalidate();return;}
         if(!small&&!help&&!compare&&selected==null&&d!=null){page=Math.Max(0,Math.Min(page-Math.Sign(e.Delta),(groups.Count-1)/PageSize));Invalidate();}
     }
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
-        if(e.KeyCode==Keys.Escape){if(help)help=false;else if(compare)compare=false;else if(small)Toggle();else selected=null;}
+        if(e.KeyCode==Keys.Escape){if(help||compare||insight!=0)Navigate(0);else if(small)Toggle();else CloseDetail();}
         if(e.KeyCode==Keys.F5)Fetch();
-        if(e.KeyCode==Keys.F1){if(small)Toggle();compare=false;help=!help;}
+        if(e.KeyCode==Keys.F1){if(small)Toggle();Navigate(help?0:4);}
         if(e.KeyCode==Keys.M)Toggle();
         if(e.KeyCode==Keys.P)Pin();
         Invalidate();
@@ -292,17 +330,15 @@ internal sealed class Dashboard : Form
         g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
         g.TextContrast=3;
         if(small){Mini();return;}
-        Logo(Side+1,17);Txt("Codex 周额度",Side+28,8,150,36,19,Ink,true);
-        if(m!=null && m.Snapshot!=DateTime.MinValue)
-            Txt(W<515?m.Snapshot.ToString("HH:mm"):(W>=566?"记录于 ":"")+Stamp(m.Snapshot),Side+148,11,W-436,31,13,(DateTime.Now-m.Snapshot).TotalMinutes>=10?Warn:Gray);
-        Btn(compare?"返回":"历史对比",RightEdge-242,11,72,30,delegate{compare=!compare;help=false;comparePage=0;paused=null;},compare);
-        Btn(help?"返回":"说明",RightEdge-166,11,50,30,delegate{help=!help;compare=false;paused=null;},help,true);
-        Btn(TopMost?"已置顶":"置顶",RightEdge-111,11,57,30,Pin,TopMost);
-        Btn("小窗",RightEdge-49,11,49,30,Toggle);
-        Rule(52);
+        Navigation();
         if(help){Explain();return;}
-        if(compare&&m!=null&&m.Active!=null){ComparePage();return;}
-        if(failure!=null||m==null||d==null){Empty();return;}
+        if(m==null){Empty();return;}
+        if(compare&&m.Active!=null){ComparePage();return;}
+        if(compare){Foot();return;}
+        if(insight==1){ForecastPage();return;}
+        if(insight==2){Prices();return;}
+        if(insight==3){DataPage();return;}
+        if(d==null){Empty();return;}
         if(selected==null){Summary();RangeMenu();Metrics();Trend();Tasks();}
         else Detail(groups.First(z=>z.Id==selected));
         Foot();
@@ -320,34 +356,40 @@ internal sealed class Dashboard : Form
     string Full(){return m.FullTokens>0?"约 "+Meter.Units(m.FullTokens)+" Token":"正在积累记录";}
     void Summary()
     {
-        int half=W/2;
-        bool narrow=W<541;
-        Txt(m.Anchored?"预计周剩余":"官方周剩余",Side-1,59,half-Side-8,26,15,Gray,true);
-        int sz=Math.Min(46,(int)((half-Side-3)/(m.Display.Length>=9?5.4:4.9)));
-        Txt(m.Display,Side-6,77,half-Side+2,58,sz,Teal,true,0,true);
-        string reset=m.Reset.ToString(narrow?"M/d HH:mm":"M 月 d 日 HH:mm")+" 重置";
-        Txt((m.Anchored?"官方 "+m.Remaining+"   ·   ":"")+reset,Side-1,130,half-Side-3,26,13,Gray);
-        Line(half,67,half,148,Muted);
-        int x=half+(narrow?15:23),ww=RightEdge-x+2;
-        Txt(m.Prior?"满周预计可用 · 参考历史":"100% 周额度预计可用",x,59,ww,26,15,Gray,true);
-        Txt(Full(),x-1,81,ww+3,48,narrow?21:25,Ink,true);
-        Txt("本周已用 "+Meter.Units(m.WeeklyTokens)+" Token",x,130,ww,26,13,Gray);
-        Rule(163);
+        var f=m.Outlook;
+        int col=Inner/3;
+        for(int j=0;j<3;j++){
+            int x=Side+j*col+(j==0?0:12),width=col-(j==0?4:12);
+            bool week=j==0,shorter=j==1;
+            if(j>0)Line(x-12,68,x-12,148,Muted);
+            string title=week?(m.Anchored?"预计周剩余":"官方周剩余"):shorter?(f.ShortValid?"5 小时剩余":"近 5 小时用量"):m.Valid?"本周用量":"本机累计";
+            bool stale=week?f.WeekStale:shorter?f.ShortStale&&f.ShortValid:false;
+            string value=week?m.Display:shorter?(f.ShortValid?Percent(f.ShortRemaining):Meter.Units(m.LastFiveHours)):Meter.Units(m.Valid?m.WeeklyTokens:m.All.Sum(i=>i.Tokens));
+            string sub=week?(m.Valid?(m.Anchored?"官方 "+m.Remaining+" · ":"")+m.Reset.ToString("M/d HH:mm")+" 重置":"等待周额度记录"):
+                       shorter?(f.ShortValid?f.ShortReset.ToString("M/d HH:mm")+" 重置":"无短期额度读数"):m.FullTokens>0&&m.Valid?"满周约 "+Meter.Units(m.FullTokens):m.Valid?"满周待估算":"当前账号 · Token";
+            if(week&&W<596&&m.Valid)sub=m.Reset.ToString("M/d HH:mm")+" 重置";
+            Txt(title+(stale?" · 旧记录":""),x-1,61,width,25,15,stale?Warn:Gray,true);
+            int sz=Math.Min(36,(int)((width-1)/Math.Max(4.6,value.Length*.61)));
+            Txt(value,x-4,82,width+5,49,sz,stale?Warn:j<2?Teal:Ink,true,0,true);
+            Txt(sub,x-1,130,width+2,23,W>=611?13:12,Gray);
+        }
+        Rule(162);
+        if(Extra>0){ForecastStrip();Rule(162+Extra);}
     }
     void RangeMenu()
     {
         int idx=Side;
-        string[] labels={"5 分钟","30 分钟","1 小时","本周","全部"};
+        string[] labels={"5 分钟","30 分钟","1 小时",m.Valid?"本周":"近 7 天","全部"};
         int[] ranges={5,30,60,0,-1};
         int[] widths={67,77,67,55,55};
         for(int j=0;j<labels.Length;j++){
             int n=ranges[j],width=widths[j]+(W<528?-4:Math.Min(24,(W-528)/12));
-            Btn(labels[j],idx,175,width,31,delegate{Window(n);},!marked.HasValue&&period==n);
+            Btn(labels[j],idx,175+Extra,width,31,delegate{Window(n);},!marked.HasValue&&period==n);
             idx+=width+5;
         }
-        Btn(marked.HasValue?"重新计量":"从现在计量",RightEdge-101,175,101,31,StartMark,marked.HasValue);
+        Btn(marked.HasValue?"重新计量":"从现在计量",RightEdge-101,175+Extra,101,31,StartMark,marked.HasValue);
     }
-    string RangeName(){return marked.HasValue?"计量期间":period<0?"全部":period==0?"本周":period==60?"近 1 小时":"近 "+period+" 分钟";}
+    string RangeName(){return marked.HasValue?"计量期间":period<0?"全部":period==0?(m.Valid?"本周":"近 7 天"):period==60?"近 1 小时":"近 "+period+" 分钟";}
     string Rate(){return Double.IsNaN(d.TokensPerMinute)?"不足 1 分钟":Meter.Units(d.TokensPerMinute)+" Token/分";}
     string Hour(){return Double.IsNaN(d.HourlyTokens)?"—":Meter.Units(d.HourlyTokens);}
     string Share(){
@@ -364,31 +406,22 @@ internal sealed class Dashboard : Form
             minutes<1?Math.Max(1,Math.Round(minutes*60))+" 秒":minutes.ToString("0.#")+" 分钟";
         return "约 "+duration+" 用掉 1%";
     }
-    string TimeLeft()
-    {
-        if(d.HoursLeft==0)return "已用完";
-        if(Double.IsNaN(d.HoursLeft))return d.HourlyShare==0?"暂无消耗":"—";
-        if(d.HoursLeft<1d/60)return "<1 分钟";
-        if(d.HoursLeft<1)return Math.Floor(d.HoursLeft*60)+" 分钟";
-        if(d.HoursLeft>9999)return ">9999 小时";
-        return d.HoursLeft.ToString("F1")+" 小时";
-    }
     void Metrics()
     {
         int col=Inner/4;
-        string[] a={RangeName()+"用量",d.AllTime?"平均每小时用量":"预计每小时用量","周额度消耗/时",d.ResetsFirst?"理论值·先重置":"预计还能用"};
-        string[] v={Meter.Units(d.Tokens),Hour(),Share(),TimeLeft()};
+        string[] a={RangeName()+"用量",d.AllTime?"平均每小时用量":"预计每小时用量","周额度消耗/时",Extra>0?"API 参考费用":"按近 1 小时"};
+        string[] v={Meter.Units(d.Tokens),Hour(),Share(),Extra>0?Money(rangeCost):Continuous()};
         for(int j=0;j<4;j++){
             int x=Side+col*j;
-            if(j>0)Line(x,223,x,267,Muted);
+            if(j>0)Line(x,223+Extra,x,267+Extra,Muted);
             int left=x+(j>0?Math.Min(16,col/12):0);
             int avail=x+col-left;
-            Txt(a[j],left-1,214,avail,25,avail<110?13:14,Gray);
+            Txt(a[j],left-1,214+Extra,avail,25,avail<110?13:14,Gray);
             int size=avail<127?19:22;
-            Txt(v[j],left-2,235,avail,37,j==3?size-1:size,j>=2?Teal:Ink,true,0,j!=3);
+            Txt(v[j],left-2,235+Extra,avail,37,j==3?Math.Min(size-1,Math.Max(13,avail*16/(10+v[j].Length*10))):size,j>=2?Teal:Ink,true,0,j!=3);
         }
     }
-    int PlotTop{get{return 309;}}
+    int PlotTop{get{return 309+Extra;}}
     int PlotBottom{get{return taskY-45;}}
     int PlotLeft{get{return Side+67;}}
     bool InPlot(){return mouse.X>=PlotLeft-3&&mouse.X<=RightEdge+3&&mouse.Y>=PlotTop-3&&mouse.Y<=PlotBottom+2;}
@@ -400,7 +433,7 @@ internal sealed class Dashboard : Form
         int x=PlotLeft,right=RightEdge-2,y=PlotTop,baseY=PlotBottom;
         float wide=right-x,high=baseY-y;
         if(n==0||high<10){
-            Txt("正在积累趋势数据",Side,286,Inner,taskY-293,14,Gray,false,1);
+            Txt("正在积累趋势数据",Side,286+Extra,Inner,taskY-293-Extra,14,Gray,false,1);
             Rule(taskY-1);return;
         }
         double range=Math.Max(1,(vals[n-1].End-vals[0].End).TotalSeconds);
@@ -416,8 +449,8 @@ internal sealed class Dashboard : Form
             var item=vals[hover];
             info=series.Stamp(item.End.AddSeconds(-series.Step))+" – "+series.Stamp(item.End)+"    "+Meter.Units(item.Tokens)+" Token";
         }
-        Txt(info,Side-1,275,Inner-160,26,14,hover>=0?Teal:Gray,hover>=0);
-        Txt(Rate(),RightEdge-166,275,168,26,14,Ink,true,2);
+        Txt(info,Side-1,275+Extra,Inner-160,26,14,hover>=0?Teal:Gray,hover>=0);
+        Txt(Rate(),RightEdge-166,275+Extra,168,26,14,Ink,true,2);
         int divs=high>=80?2:1;
         for(int j=0;j<=divs;j++){
             float yy=baseY-high*j/divs;
@@ -466,7 +499,7 @@ internal sealed class Dashboard : Form
             string profile=row.Model+(compact?" · ":"   ·   推理：")+row.Effort;
             Txt(profile,Side+70,textY+21,Inner-278,22,compact&&row.Effort.Length>5?12:13,Gray);
             Txt(Meter.Units(row.Recent)+" Token/分",RightEdge-183,textY,170,24,16,Teal,true,2);
-            string price=ApiPrice.Label(row.Yuan);
+            string price=Money(row.Cost);
             int priceWidth=price.Length>11?101:price.Length>10?89:price.Length>8?79:68;
             string total=Meter.Units(row.Total);
             string prefix=priceWidth>80||total.Length>6?"累计 ":turns?"本次累计 ":"对话累计 ";
@@ -491,13 +524,13 @@ internal sealed class Dashboard : Form
     }
     void Detail(Group row)
     {
-        Btn("‹ 返回",Side,62,65,30,delegate{selected=null;});
+        Btn("‹ 返回",Side,62,65,30,CloseDetail);
         Txt(row.Title,Side+75,62,Inner-75,30,17,Ink,true);
         Txt(SpeedLabel(row),Side-1,96,89,27,16,Teal,true);
         Txt(row.Model+"   ·   推理强度："+row.Effort,Side+87,96,Inner-87,27,16,Ink,true);
         string range=row.First.ToString("MM/dd HH:mm")+" – "+row.Last.ToString(row.First.Date==row.Last.Date?"HH:mm":"MM/dd HH:mm");
         Txt(range,Side-1,124,Inner-215,23,13,Gray);
-        Txt("API 折合人民币  "+ApiPrice.Label(row.Yuan),RightEdge-219,123,219,25,15,Teal,true,2);
+        Txt("API 折合人民币  "+Money(row.Cost),RightEdge-219,123,219,25,15,Teal,true,2);
         Rule(152);
         long input=row.Items.Sum(z=>z.Row.Input),cache=row.Items.Sum(z=>z.Row.Cached),output=row.Items.Sum(z=>z.Row.Output);
         var labels=new[]{turns?"本次提问累计":"对话累计","最近 60 秒","占本机全部用量","未缓存输入","缓存输入","输出（含推理）"};
@@ -559,31 +592,35 @@ internal sealed class Dashboard : Form
     void Foot()
     {
         Rule(H-29);
-        string s=m.Errors>0?"部分记录读取失败，本机统计可能偏低":!m.Calibrated?"历史记录不足，暂时只显示官方剩余和 Token 用量":
-            m.ThisWeek.Mixed?"包含未识别的模型，暂时只显示官方剩余和 Token 用量":
-            d.AllTime?"全部记录跨越多个周期，暂不推算每小时周额度占比":
-            m.Basis+"   ·   "+DayLine();
-        Txt(s,9,H-28,W-18,26,13,m.Errors>0||m.ThisWeek.Mixed?Warn:Gray,false,1);
+        bool warn=m.Errors>0||failure!=null||!m.Valid||m.Outlook.WeekStale;
+        Group detail=selected==null||insight!=0?null:groups.Find(g=>g.Id==selected);
+        string status=failure!=null?"读取失败，保留旧数据":m.Errors>0?"有 "+m.Errors+" 项读取异常，估算暂停":
+            detail!=null?(detail.Cost.MissingCount>0?"未定价 "+Meter.Units(detail.Cost.MissingTokens)+"  ·  ":"")+"快速加价 "+(detail.Cost.PricedCount>0?ApiPrice.Label(detail.Cost.FastExtra):"—")+"  ·  缓存净省 "+(detail.Cost.PricedCount>0?ApiPrice.Label(detail.Cost.CacheSaved):"—"):
+            !m.Valid?"无有效周快照，仍可查看本机用量":m.Outlook.WeekStale?"周快照已旧，等待新记录":
+            "周快照 "+Fresh(m.Snapshot)+"  ·  5 小时快照 "+Fresh(m.Outlook.ShortSnapshot);
+        Txt(status,Side-1,H-28,Inner-98,26,13,warn?Warn:Gray);
+        Btn("数据状态 ›",RightEdge-87,H-28,87,26,delegate{Navigate(3);},false,true);
     }
     void Mini()
     {
-        Logo(17,14);Txt(m!=null&&m.Anchored?"预计周剩余":"官方周剩余",44,7,W-284,29,14,Ink,true);
+        Logo(17,14);Txt("周额度",44,7,W-284,29,14,Ink,true);
         Btn(marked.HasValue?"回到 30 分钟":"从现在计量",W-232,8,103,28,delegate{if(marked.HasValue)Window(30);else StartMark();},marked.HasValue);
         Btn(TopMost?"已置顶":"置顶",W-124,8,57,28,Pin,TopMost);
         Btn("展开",W-62,8,48,28,Toggle);
-        if(failure!=null||m==null||d==null){Empty();return;}
+        if(m==null||d==null){Empty();return;}
         int cut=85+Math.Max(0,(H-168)/3);
-        Txt(m.Display,11,35,W/2+22,cut-36,Math.Min(36,(W/2+12)/6),Teal,true,0,true);
-        Txt("官方 "+m.Remaining,W/2+12,cut-49,W/2-26,23,14,Ink,true,2);
-        Txt(m.FullTokens>0?(m.Prior?"参考历史 ":"满周")+Full():"满周用量待估算",W/2+10,cut-27,W/2-24,22,13,Gray,false,2);
+        var f=m.Outlook;
+        Txt(m.Display,11,35,W/2+22,cut-36,Math.Min(36,(W/2+12)/6),f.WeekStale?Warn:Teal,true,0,true);
+        Txt("5 小时剩余 "+Percent(f.ShortRemaining)+(f.ShortStale?"（旧）":""),W/2,cut-49,W/2-14,23,14,f.ShortStale?Warn:Ink,true,2);
+        Txt(m.Valid?"官方周剩余 "+m.Remaining+" · "+Fresh(m.Snapshot):"暂无周额度快照",W/2,cut-27,W/2-14,22,13,Gray,false,2);
         Line(17,cut,W-17,cut,Muted);
         int a=cut+3+(H-cut-83)/5,b=cut+(H-cut)/2-13,c=H-29;
         Txt(RangeName()+"   "+Meter.Units(d.Tokens)+" Token",14,a,W/2+24,24,14,Ink,true);
         Txt(Rate(),W/2+18,a,W/2-32,24,14,Ink,true,2);
-        Txt("预计每小时 "+Hour()+" Token",14,b,W/2+35,24,14,Teal,true);
-        Txt("用掉周额度 "+Share(),W/2+29,b,W/2-43,24,14,Teal,true,2);
-        Txt(m.Errors>0?"记录不全":(d.ResetsFirst?"先重置 · 理论 ":"预计还能用 ")+TimeLeft(),14,c,W/2+8,22,13,m.Errors>0?Warn:Teal,true);
-        Txt(Stamp(m.Snapshot)+" 记录",W/2,c,W/2-14,22,13,Gray,false,2);
+        Txt("每小时 "+Hour()+" Token",14,b,W/2+17,24,14,Gray);
+        Txt("周额度消耗 "+Share()+"/时",W/2+12,b,W/2-26,24,14,Gray,false,2);
+        Txt(m.Errors>0||failure!=null?"读取异常":(f.ActiveResetsFirst?"先重置 · 理论 ":"按近 1 小时  ")+Continuous(),14,c,W/2+12,22,13,m.Errors>0||failure!=null?Warn:Teal,true);
+        Txt("每日预算 "+Percent(f.DailyBudget),W/2,c,W/2-14,22,13,Teal,true,2);
     }
     string DayLine()
     {
@@ -676,16 +713,18 @@ internal sealed class Dashboard : Form
     void Explain()
     {
         int top=68,step=Math.Min(114,(H-137)/5);
-        Info(top,"预计周剩余","重置后先参考同账号、同套餐的历史记录，随后逐步改用本期数据。","从最新官方整数扣除后续预计消耗。小数会受其他设备和延迟记账影响。");
-        Info(top+step,"每小时预测","按所选时段的平均速度推算，包含空闲时间。","剩余时长按预计剩余除以每小时消耗计算。若先重置则标注理论时长。");
-        Info(top+2*step,"用量折线图","每个读数对应一段时间的 Token 用量。越高表示消耗越快。","鼠标移到线上可查看数值，移开后图表继续更新。");
-        Info(top+3*step,"按对话和按每次提问","当前为主对话最新设置，本轮为该轮最后一条主对话用量记录。","点开可查每轮模型、推理和速度。轮次按本机有用量的提问从早到晚编号。");
-        Info(top+4*step,"API 人民币估价 · 仅供参考","按模型、速度、输入、缓存和输出折算，与订阅实际扣费无关。","采用 2026/12/28 价格和固定汇率，1 美元折合 6.7017 元。1B = 1,000M。");
+        Info(top,"额度与预测","周剩余的小数是本机估算。5 小时没有有效快照时只显示近 5 小时用量。","上方预测固定按近一小时或平时习惯计算，不随图表切换。点“预测”查详情。");
+        Info(top+step,"图表与对话","时段仅影响图表和下方的时段指标，空闲时间也计入平均值。","列表绿色为最近 60 秒用量，累计值含子任务。1M 为百万，1B 为十亿。");
+        Info(top+2*step,"模型与速度","当前设置取主对话最新记录。点开对话可按轮次查看历史和快速模式。","“数据状态”可查缓存、重复记录、上下文压缩用量和第三方许可。");
+        Info(top+3*step,"API 人民币估价","费用页支持编辑及重载本机价表。部分缺价时只合计已知费用。","参考汇率为 1 美元兑 "+ApiPrice.YuanPerDollar.ToString("0.####")+" 元。金额与实际订阅扣款无关。");
+        Info(top+4*step,"任务栏与提醒","最小化后从托盘恢复，右键可关闭低额提醒。关闭窗口即可退出。","官方余量进入 20%、10%、5% 和 0% 时提醒。快照过旧时暂停提醒。");
         Rule(H-65);
         string note=m!=null&&m.Calibrated?"用于估算的 "+Meter.Units(m.SampleTokens)+" Token 中，缓存输入占 "+(100*m.CacheShare).ToString("F1")+"%。":"记录不足时只显示官方剩余和本机 Token 用量。";
         Txt(note,Side,H-63,Inner,30,14,Teal,true);
-        Txt("每 1.5 秒检查本机新记录。无需联网，关闭即退出。",Side,H-34,Inner,25,13,Gray);
+        Txt("每 1.5 秒检查本机新记录。点下方按钮查看读取详情。",Side,H-34,Inner-110,25,13,Gray);
+        Btn("数据状态",RightEdge-93,H-36,93,28,delegate{Navigate(3);});
     }
+    internal void RestoreFromTray(){if(desktop!=null)desktop.ShowWindow();}
     void Info(int y,string title,string one,string two)
     {
         int sz=W<525?13:14;
@@ -704,7 +743,10 @@ internal sealed class Dashboard : Form
     internal void Preview(Meter data,string path)
     {
         m=data;Rebuild();
-        Shot(path+"main",604,728,1);
+        Shot(path+"main",658,790,1);
+        Navigate(1);Shot(path+"forecast",658,790,1);Shot(path+"fmin",488,554,1);
+        Navigate(2);Shot(path+"fees",658,790,1);Shot(path+"cmin",488,554,1);
+        Navigate(3);Shot(path+"data",488,554,1);Navigate(0);
         compare=true; Shot(path+"compare",604,728,1); Shot(path+"comparemin",488,554,1); Shot(path+"compare125",604,728,1.25f); compare=false;
         small=true;Shot(path+"small",408,188,1);Shot(path+"tiny",376,168,1);
         small=false;help=true;Shot(path+"help",488,554,1);
@@ -734,7 +776,17 @@ internal static class App
 #if PREVIEW
         using(var form=new Dashboard("",true))form.Preview(Demo.Create(),"");
 #else
-        Application.Run(new Dashboard(home,false));
+        ApiPrice.Reload();
+        bool first;
+        string name="Local\\CodexUsageMeter-v9-"+System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+        using(var wake=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,name,out first)){
+            if(!first){wake.Set();return;}
+            using(var form=new Dashboard(home,false))
+            using(var check=new Timer{Interval=350}){
+                check.Tick+=delegate{if(wake.WaitOne(0))form.RestoreFromTray();};
+                check.Start();Application.Run(form);
+            }
+        }
 #endif
     }
 }

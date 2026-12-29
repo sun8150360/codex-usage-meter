@@ -112,6 +112,30 @@ public class LiveTest {
          Assert(Get(form,"selected")==null,"back from history");
          t.GetField("turns",A).SetValue(form,true);Run("Rebuild");
          Assert(CurrentSpeed()=="本轮：标准","past turn retains its actual speed");
+         Run("Navigate",1);PaintTest();
+         Assert((int)Get(form,"insight")==1,"open predictions");
+         Run("Navigate",2);PaintTest();
+         foreach(int idx in new[]{0,1,2,3}){
+             Run("SelectPeriod",idx);PaintTest();
+             Assert(((System.Collections.IList)Get(form,"rankings")).Count==1,"price breakdown for period "+idx);
+         }
+         ClickAt(50,323);PaintTest();
+         Assert(Get(form,"selected")!=null,"ranking opens full conversation");
+         ClickAt(50,76);PaintTest();
+         Assert((int)Get(form,"insight")==2,"return to filtered costs");
+         Run("Navigate",3);PaintTest();
+         Assert((int)Get(form,"insight")==3,"coverage and cache status");
+         Run("Navigate",0);
+         File.WriteAllText(file,"{\"timestamp\":\""+DateTime.UtcNow.ToString("o")+"\",\"type\":\"turn_context\",\"payload\":{\"service_tier\":\"default\",\"model\":\"gpt-6.3-astra\",\"turn_id\":\"local\"}}\n"+Usage(9,70).Replace("10080","300"));
+         phase++;return;
+       }
+       if(phase==5&&Percent()<0){
+         PaintTest();
+         Assert(Get(form,"d")!=null&&((System.Collections.IList)Get(form,"groups")).Count==1,"no weekly snapshot preserves local conversation");
+         Run("Window",0);PaintTest();
+         Assert((string)RunValue("RangeName")=="近 7 天","rolling week fallback");
+         Run("Navigate",2);PaintTest();
+         Assert((decimal)Get(Get(form,"bill"),"Yuan")>0m,"local-only costs without quota");
          Console.WriteLine("Tested release binary. Elapsed approx. "+ticks*150+" ms");
          phase++;Application.ExitThread();
        }

@@ -1,0 +1,269 @@
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+// Owned by the UI thread. No startup task, login access or network connection.
+internal sealed class Desktop : IDisposable
+{
+    readonly Form form;
+    readonly Action restoreFull, toggleMini, openCosts;
+    readonly Icon originalIcon;
+    readonly NotifyIcon tray;
+    readonly ContextMenuStrip menu;
+    readonly string path;
+    readonly Settings settings;
+    bool compact, restoring, disposed, maximized;
+    Icon current;
+    int iconNumber = -2;
+    bool dimmed;
+
+    internal sealed class Placement
+    {
+        public int X, Y, Width, Height, Dpi;
+        public Placement() {}
+        internal static Placement From(Rectangle r, int dpi)
+        {
+            return new Placement { X=r.X, Y=r.Y, Width=r.Width, Height=r.Height, Dpi=dpi };
+        }
+        internal Rectangle Fit(Rectangle area, Size minimum, int dpi)
+        {
+            double scale = Dpi>=48 && Dpi<=960 ? dpi/(double)Dpi : 1;
+            int w=(int)Math.Min(area.Width,Math.Max(Math.Max(1,minimum.Width),Math.Round(Width*scale)));
+            int h=(int)Math.Min(area.Height,Math.Max(Math.Max(1,minimum.Height),Math.Round(Height*scale)));
+            return new Rectangle(Math.Max(area.Left,Math.Min(X,area.Right-w)),
+                Math.Max(area.Top,Math.Min(Y,area.Bottom-h)),w,h);
+        }
+    }
+
+    internal sealed class Threshold
+    {
+        public long Reset;
+        public int Stage;
+        public Threshold() {}
+        internal bool Cross(double left, DateTime reset)
+        {
+            long stamp=Meter.Unix(reset);
+            if(Reset<stamp-90 || Reset>stamp+90){Reset=stamp;Stage=0;}
+            int next=left<=0?4:left<=5?3:left<=10?2:left<=20?1:0;
+            if(next<=Stage)return false;
+            Stage=next;
+            return true;
+        }
+    }
+    internal sealed class Settings
+    {
+        public Placement Normal, Small;
+        public bool Pinned, Compact, Alerts=true;
+        public string Scope;
+        public Threshold Weekly=new Threshold(), Short=new Threshold();
+        public Settings() {}
+        // Use official readings rather than inferred decimals for low-quota alerts.
+        internal string Message(Meter m, Forecast f)
+        {
+            if(!Alerts || m==null || f==null || m.Errors!=0)return "";
+            bool weekly=m.Valid && !f.WeekStale && m.Snapshot!=DateTime.MinValue;
+            bool hourly=f.ShortValid && !f.ShortStale && f.ShortSnapshot!=DateTime.MinValue;
+            if(!weekly && !hourly)return "";
+            string key;
+            using(var hash=SHA256.Create())
+                key=Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(m.Account+"\n"+m.Plan)));
+            if(Scope!=key){Scope=key;Weekly=new Threshold();Short=new Threshold();}
+            string result="";
+            if(weekly && Weekly.Cross(100-m.Used,m.Reset))
+                result="周额度剩余 "+m.Remaining+"，"+m.Reset.ToString("MM/dd HH:mm")+" 重置";
+            if(hourly && Short.Cross(f.ShortRemaining,f.ShortReset))
+                result+=(result.Length==0?"":"\n")+"5 小时额度剩余 "+f.ShortRemaining.ToString("0.##")+"%，"+f.ShortReset.ToString("HH:mm")+" 重置";
+            return result;
+        }
+        internal static Settings Read(string file)
+        {
+            try{
+                var fi=new FileInfo(file);
+                if(fi.Exists && fi.Length<16384 && (fi.Attributes&FileAttributes.ReparsePoint)==0){
+                    var s=new JavaScriptSerializer().Deserialize<Settings>(File.ReadAllText(file));
+                    if(s!=null&&s.Weekly!=null&&s.Short!=null)return s;
+                }
+            }catch(Exception){ /* Missing or damaged preferences must not block startup. */ }
+            return new Settings();
+        }
+        internal void Write(string file)
+        {
+            if(String.IsNullOrEmpty(file))return;
+            string tmp=file+"."+Guid.NewGuid().ToString("N")+".tmp";
+            try{
+                Directory.CreateDirectory(Path.GetDirectoryName(file));
+                File.WriteAllText(tmp,new JavaScriptSerializer().Serialize(this));
+                if(File.Exists(file))File.Replace(tmp,file,null);else File.Move(tmp,file);
+            }catch(Exception){ /* Continue with memory-only settings on read-only profiles. */ }
+            finally{try{if(File.Exists(tmp))File.Delete(tmp);}catch(Exception){}}
+        }
+    }
+
+    public Desktop(Form form, Action restoreFull, Action toggleMini, Action openCosts)
+    {
+        this.form=form;this.restoreFull=restoreFull;this.toggleMini=toggleMini;this.openCosts=openCosts;
+        originalIcon=form.Icon;
+        string appData=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        path=appData.Length==0?null:Path.Combine(appData,"CodexUsageMeter","desktop-v1.json");
+        settings=Settings.Read(path);
+        menu=new ContextMenuStrip();
+        menu.Items.Add("打开主窗口",null,delegate{ShowWindow();this.restoreFull();});
+        var mini=menu.Items.Add("小窗",null,delegate{ShowWindow();this.toggleMini();});
+        menu.Items.Add("费用",null,delegate{ShowWindow();this.restoreFull();this.openCosts();});
+        var pin=new ToolStripMenuItem("置顶",null,delegate{form.TopMost=!form.TopMost;Save();});
+        var alert=new ToolStripMenuItem("低额度提醒",null,delegate{settings.Alerts=!settings.Alerts;Save();});
+        menu.Items.Add(pin);menu.Items.Add(alert);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("退出",null,delegate{form.Close();});
+        menu.Opening+=delegate{pin.Checked=form.TopMost;alert.Checked=settings.Alerts;mini.Text=compact?"展开":"小窗";};
+        tray=new NotifyIcon{Icon=originalIcon??SystemIcons.Application,Text="Codex 周额度",ContextMenuStrip=menu};
+        tray.MouseClick+=delegate(object sender,MouseEventArgs e){if(e.Button==MouseButtons.Left)ShowWindow();};
+        tray.BalloonTipClicked+=delegate{ShowWindow();};
+        tray.Visible=true;
+        form.Resize+=Resized;
+        form.ResizeEnd+=SaveBounds;
+        form.FormClosing+=SaveOnClose;
+        SystemEvents.DisplaySettingsChanged+=DisplayChanged;
+    }
+
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
+    int Dpi()
+    {
+        try{return Math.Max(96,(int)GetDpiForWindow(form.Handle));}
+        catch(EntryPointNotFoundException){using(var g=form.CreateGraphics())return (int)g.DpiX;}
+    }
+    void Save()
+    {
+        if(disposed||restoring||form.IsDisposed)return;
+        settings.Pinned=form.TopMost;
+        settings.Compact=compact;
+        Rectangle r=form.WindowState==FormWindowState.Normal?form.Bounds:form.RestoreBounds;
+        if(r.Width>0 && r.Height>0 && r.X>-30000 && r.Y>-30000){
+            var p=Placement.From(r,Dpi());
+            if(compact)settings.Small=p;else settings.Normal=p;
+        }
+        settings.Write(path);
+    }
+    void SaveBounds(object sender,EventArgs e){Save();}
+    void SaveOnClose(object sender,FormClosingEventArgs e){Save();}
+    void Apply(Placement p)
+    {
+        if(p==null||p.Width<=0||p.Height<=0||form.WindowState!=FormWindowState.Normal)return;
+        Rectangle area=Screen.FromPoint(new Point(p.X,p.Y)).WorkingArea;
+        // Moving before sizing lets the host process WM_DPICHANGED first.
+        form.Location=p.Fit(area,form.MinimumSize,Dpi()).Location;
+        if(form.MinimumSize.Width>area.Width || form.MinimumSize.Height>area.Height)
+            form.MinimumSize=new Size(Math.Min(form.MinimumSize.Width,area.Width),Math.Min(form.MinimumSize.Height,area.Height));
+        form.Bounds=p.Fit(area,form.MinimumSize,Dpi());
+    }
+    public void RestoreBounds()
+    {
+        restoring=true;
+        try{
+            form.TopMost=settings.Pinned;
+            Apply(settings.Normal);
+            if(settings.Compact){toggleMini();compact=true;Apply(settings.Small);}
+        }finally{restoring=false;}
+    }
+    public void SetCompact(bool value)
+    {
+        if(disposed||compact==value)return;
+        compact=value;
+        if(!restoring)Apply(compact?settings.Small:settings.Normal);
+    }
+    void DisplayChanged(object sender,EventArgs e)
+    {
+        if(disposed||!form.IsHandleCreated)return;
+        try{form.BeginInvoke((Action)delegate{
+            if(!disposed&&form.WindowState==FormWindowState.Normal)
+                Apply(Placement.From(form.Bounds,Dpi()));
+        });}catch(InvalidOperationException){}
+    }
+    void Resized(object sender,EventArgs e)
+    {
+        if(disposed)return;
+        if(form.WindowState==FormWindowState.Minimized)HideToTray();
+        else maximized=form.WindowState==FormWindowState.Maximized;
+    }
+    public void HideToTray()
+    {
+        if(!disposed&&form.Visible){Save();form.Hide();}
+    }
+    public void ShowWindow()
+    {
+        if(disposed||form.IsDisposed)return;
+        bool max=maximized;
+        if(form.WindowState==FormWindowState.Minimized)
+            form.WindowState=max?FormWindowState.Maximized:FormWindowState.Normal;
+        if(!form.Visible)form.Show();
+        form.BringToFront();
+        form.Activate();
+    }
+    internal static Icon MakeIcon(int number,bool stale)
+    {
+        const int size=64;
+        using(var image=new Bitmap(size,size))
+        using(var g=Graphics.FromImage(image))
+        using(var bg=new SolidBrush(stale||number<0?Color.FromArgb(89,102,113):
+            number<=10?Color.FromArgb(174,49,42):number<=20?Color.FromArgb(151,88,10):Color.FromArgb(0,104,91)))
+        using(var font=new Font("Segoe UI",number>=100?31:43,FontStyle.Bold,GraphicsUnit.Pixel))
+        using(var format=new StringFormat{Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center}){
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
+            g.FillRectangle(bg,0,0,size,size);
+            g.DrawString(number<0?"–":number.ToString(),font,Brushes.White,new RectangleF(-3,-2,size+6,size),format);
+            IntPtr handle=image.GetHicon();
+            try{using(var ico=Icon.FromHandle(handle))return (Icon)ico.Clone();}
+            finally{DestroyIcon(handle);}
+        }
+    }
+    internal static string Hint(Meter m, Forecast f)
+    {
+        if(m==null || f==null)return "Codex 周额度 · 暂无记录";
+        string week=m.Valid?m.Remaining+(f.WeekStale?"（旧）":""):"—";
+        string shortText=f.ShortValid?f.ShortRemaining.ToString("0.##")+"%"+(f.ShortStale?"（旧）":""):"—";
+        return "Codex 周剩余 "+week+" · 5 小时剩余 "+shortText+(m.Errors>0?" · 读取异常":"");
+    }
+    public void Update(Meter m, Forecast f, bool compact)
+    {
+        if(disposed||form.IsDisposed)return;
+        SetCompact(compact);
+        string hint=Hint(m,f);
+        if(tray.Text!=hint)tray.Text=hint;
+        int n=m!=null&&m.Valid?(int)Math.Ceiling(Math.Max(0,Math.Min(100,m.Estimate))):-1;
+        bool stale=m==null||f==null||f.WeekStale||m.Errors!=0;
+        if(iconNumber!=n||dimmed!=stale){
+            var next=MakeIcon(n,stale);
+            var old=current;
+            tray.Icon=next;form.Icon=next;
+            current=next;iconNumber=n;dimmed=stale;
+            if(old!=null)old.Dispose();
+        }
+        string message=settings.Message(m,f);
+        if(message.Length>0){
+            Save();
+            tray.ShowBalloonTip(6000,"Codex 额度提醒",message,ToolTipIcon.Warning);
+        }
+    }
+    public void Dispose()
+    {
+        if(disposed)return;
+        disposed=true;
+        SystemEvents.DisplaySettingsChanged-=DisplayChanged;
+        form.Resize-=Resized;
+        form.ResizeEnd-=SaveBounds;
+        form.FormClosing-=SaveOnClose;
+        tray.Visible=false;tray.Dispose();menu.Dispose();
+        if(!form.IsDisposed&&!form.Disposing)form.Icon=originalIcon;
+        if(current!=null)current.Dispose();
+    }
+}

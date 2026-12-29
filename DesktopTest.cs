@@ -1,0 +1,82 @@
+using System;
+using System.Drawing;
+using System.IO;
+
+// Exercise thresholds, local settings, geometry and icon creation without
+// registering a shell icon, displaying a window or posting any notification.
+internal static class DesktopTest
+{
+    static int count;
+    static void Check(bool ok, string label)
+    {
+        if(!ok)throw new Exception(label);
+        Console.WriteLine("PASS "+label);
+        count++;
+    }
+    static void Main()
+    {
+        var now=new DateTime(2026,6,18,15,0,0,DateTimeKind.Local);
+        var m=new Meter{Account="synthetic-user",Plan="test",Now=now,Reset=now.AddDays(3),Snapshot=now,Used=79};
+        var f=new Forecast{ShortValid=true,ShortSnapshot=now,ShortReset=now.AddHours(3),ShortRemaining=21};
+        var s=new Desktop.Settings();
+        Check(s.Alerts && s.Message(m,f)=="","alerts default on without premature notification");
+        m.Used=80;
+        Check(s.Message(m,f).Contains("20%")&&s.Message(m,f)=="","weekly 20% alert once");
+        m.Used=83;
+        m.Reset=m.Reset.AddSeconds(1);
+        Check(s.Message(m,f)=="","ignore timestamp jitter");
+        f.ShortRemaining=18;
+        Check(s.Message(m,f).Contains("5 小时")&&s.Message(m,f)=="","independent short window");
+        f.ShortRemaining=9;m.Used=90;
+        string pair=s.Message(m,f);
+        Check(pair.Contains("9%")&&pair.Contains("10%")&&s.Message(m,f)=="","coalesce simultaneous warnings");
+        m.Used=98;m.Errors=1;
+        Check(s.Message(m,f)=="","read failure suppresses alerts");
+        m.Errors=0;f.WeekStale=true;
+        Check(s.Message(m,f)=="","stale weekly reading suppressed");
+        f.WeekStale=false;s.Alerts=false;
+        Check(s.Message(m,f)=="","disabled warnings silent");
+        s.Alerts=true;
+        Check(s.Message(m,f).Contains("2%")&&s.Message(m,f)=="","crossing several points emits one current reading");
+        m.Used=95;f.ShortStale=true;f.ShortRemaining=4;
+        Check(s.Message(m,f)=="","rebound and stale short reading suppressed");
+        m.Used=100;
+        Check(s.Message(m,f).Contains("0%")&&s.Message(m,f)=="","exhaustion once");
+        m.Reset=m.Reset.AddDays(7);m.Used=81;
+        Check(s.Message(m,f).Contains("19%"),"weekly reset re-arms warnings");
+        f.ShortStale=false;f.ShortReset=f.ShortReset.AddHours(5);f.ShortRemaining=15;
+        Check(s.Message(m,f).Contains("15%"),"short reset re-arms warnings");
+        m.Account="other-synthetic-user";
+        Check(s.Message(m,f).Contains("19%"),"different account tracks separate thresholds");
+        m.Errors=1;f.WeekStale=true;
+        string hint=Desktop.Hint(m,f);
+        Check(hint.Contains("19%")&&hint.Contains("15%")&&hint.Contains("旧")&&hint.Contains("异常")&&hint.Length<=63,
+              "tooltip includes both quotas and freshness");
+        m.Errors=0;f.WeekStale=false;
+
+        var box=Desktop.Placement.From(new Rectangle(-3000,3400,700,600),96);
+        var normal=new Rectangle(0,0,1920,1080);
+        Check(box.Fit(normal,Size.Empty,144)==new Rectangle(0,180,1050,900),"rescale at 150% and return unplugged screen");
+        var left=new Rectangle(-1280,0,1280,960);
+        Check(box.Fit(left,Size.Empty,192)==left,"clamp oversize on negative monitor");
+        box=Desktop.Placement.From(new Rectangle(10,20,100,110),96);
+        Check(box.Fit(normal,new Size(500,600),96)==new Rectangle(10,20,500,600),"host minimum size");
+        s.Pinned=true;s.Compact=true;s.Small=box;
+        string file=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"desktop","synthetic-settings-"+Guid.NewGuid().ToString("N")+".json");
+        try{
+            s.Write(file);
+            var saved=Desktop.Settings.Read(file);
+            Check(saved.Pinned&&saved.Compact&&saved.Small.Height==110&&saved.Message(m,f)=="","restart preserves geometry and warning deduplication");
+            Check(!File.ReadAllText(file).Contains("synthetic-user"),"settings omit raw account IDs");
+            saved.Alerts=false;saved.Write(file);
+            Check(!Desktop.Settings.Read(file).Alerts,"alert switch persisted");
+            File.WriteAllText(file,"<broken>");
+            Check(Desktop.Settings.Read(file).Alerts,"corrupt preference fallback");
+        }finally{if(File.Exists(file))File.Delete(file);}
+        foreach(int n in new[]{-1,0,1,20,99,100})
+            using(var icon=Desktop.MakeIcon(n,n==-1))
+            using(var b=icon.ToBitmap())
+                Check(icon.Width==64&&b.Width==64,"independently owned tray icon "+n);
+        Console.WriteLine("TOTAL "+count);
+    }
+}

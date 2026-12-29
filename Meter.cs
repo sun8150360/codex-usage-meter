@@ -127,6 +127,15 @@ internal sealed class Meter
     internal History ThisWeek=new History();
     internal List<Reading> Events=new List<Reading>();
     internal List<Reading> All=new List<Reading>();
+    internal List<Reading> Compactions=new List<Reading>();
+    internal Forecast Outlook=new Forecast();
+    internal int CompressedFiles=0,Duplicates=0,CacheHits=0;
+    internal bool HasLocal {get{return All.Count>0||Compactions.Count>0;}}
+    internal long LastFiveHours { get {
+        long total=0;
+        for(int i=All.Count-1;i>=0&&All[i].At>Now.AddHours(-5);i--)total+=All[i].Tokens;
+        return total;
+    }}
     internal readonly Dictionary<string,UsageRow> Settings=new Dictionary<string,UsageRow>();
     internal long WeeklyTokens, FullTokens, SampleTokens;
     internal double CacheShare;
@@ -250,20 +259,34 @@ internal sealed class Meter
         SampleTokens=Sample.Sum(t=>t.Tokens);
         if(SampleTokens>0)CacheShare=Sample.Sum(t=>t.Cached)/(double)SampleTokens;
     }
+    private List<UsageRow> snapshotRows;
+    internal Meter Advance(DateTime now)
+    {
+        var copy=(Meter)MemberwiseClone();
+        copy.Now=now;
+        copy.Outlook=Forecast.Build(copy,snapshotRows);
+        return copy;
+    }
     internal static Meter Build(List<UsageRow> source,Dictionary<string,string> names,DateTime now,int errors,
                                 IEnumerable<UsageRow> settings=null)
     {
         Meter m=new Meter{Now=now,Errors=errors};
         var rows=source.Where(x=>x.Time<=now).OrderBy(x=>x.Time).ToList();
-        UsageRow last=rows.LastOrDefault(HasWeek);
-        if(last==null)return m;
-        m.Account=last.Account;m.Plan=last.Plan;
+        // A new account can have local activity before its first weekly snapshot.
+        // Do not borrow a snapshot, history, or calibration from the previous account.
+        UsageRow newest=rows.LastOrDefault(x=>!x.Compaction)??rows.LastOrDefault();
+        if(newest==null)return m;
+        m.Account=newest.Account;
+        var related=rows.Where(r=>String.Equals(m.Account,r.Account,StringComparison.Ordinal)).ToList();
+        m.snapshotRows=related;
+        UsageRow last=related.LastOrDefault(HasWeek)??newest;
+        m.Plan=String.IsNullOrEmpty(newest.Plan)?last.Plan:newest.Plan;
+        m.Start=now.AddDays(-7);
         if(settings!=null)foreach(var s in settings){
             if(s.Time>now||s.Account!=m.Account||String.IsNullOrEmpty(s.FileId)||!String.IsNullOrEmpty(s.ParentId))continue;
             UsageRow old;
             if(!m.Settings.TryGetValue(s.FileId,out old)||s.Time>=old.Time)m.Settings[s.FileId]=s;
         }
-        var related=rows.Where(r=>String.Equals(last.Account,r.Account,StringComparison.Ordinal)).ToList();
         var parents=new Dictionary<string,string>();
         foreach(var r in related)
             if(!String.IsNullOrEmpty(r.FileId)&&!String.IsNullOrEmpty(r.ParentId)&&r.ParentId!=r.FileId)parents[r.FileId]=r.ParentId;
@@ -275,7 +298,7 @@ internal sealed class Meter
         foreach(var r in related)
         {
             double w=Weight(r);
-            bool same=r.Plan==last.Plan||(String.IsNullOrEmpty(r.Plan)&&r.Reset==0&&current!=null);
+            bool same=!r.Compaction&&(r.Plan==m.Plan||(String.IsNullOrEmpty(r.Plan)&&r.Reset==0&&current!=null));
             bool belongs=false;
             if(same&&HasWeek(r)&&r.Time>=Local(r.Reset-604890)&&r.Time<Local(r.Reset))
             {
@@ -305,6 +328,7 @@ internal sealed class Meter
                 title="会话 "+chat.Substring(Math.Max(0,chat.Length-5));
             title=title.Replace('\r',' ').Replace('\n',' ').Replace('\t',' ').Trim();
             var item=new Reading{Row=r,Chat=chat,Label=title,Turn=chat+"|"+(r.Turn??""),Value=w};
+            if(r.Compaction){m.Compactions.Add(item);continue;}
             if(!String.IsNullOrEmpty(r.Turn)){
                 Dictionary<string,int> turns;
                 if(!numbers.TryGetValue(chat,out turns))numbers[chat]=turns=new Dictionary<string,int>();
@@ -314,55 +338,16 @@ internal sealed class Meter
             m.All.Add(item);
             if(belongs){m.Events.Add(item);m.WeeklyTokens+=item.Tokens;if(w<=0)m.Unknown++;}
         }
-        if(current==null)return m;
+        if(current==null){m.Outlook=Forecast.Build(m,related);return m;}
         m.Active=current;m.ThisWeek=current.Track;
         if(m.Events.Count>0&&m.Events[0].At<m.Start)m.Start=m.Events[0].At;
         m.Calibrate();
         m.Cycles.Reverse();
+        m.Outlook=Forecast.Build(m,related);
         return m;
     }
 }
 
-// Offline reference prices in USD per million tokens, 2026-12-28.
-// Kept separate from the historical quota calibration used by Weight().
-internal static class ApiPrice
-{
-    internal const decimal YuanPerDollar=6.7017m;
-    internal static decimal? Dollars(UsageRow r)
-    {
-        string model=(r.Model??"").ToLowerInvariant();
-        decimal input;
-        switch(model){
-            case "gpt-6.3-astra":case "gpt-6.2-astra":input=8m;break;
-            case "gpt-6.2-sol":input=2m;break;
-            case "gpt-6.1-terra":input=1m;break;
-            case "gpt-6-luna":input=.10m;break;
-            default:return null;
-        }
-        decimal tier;
-        switch((r.Tier??"").ToLowerInvariant()){
-            case "standard":case "default":case "auto":tier=1m;break;
-            case "fast":case "priority":tier=2m;break;
-            case "ultrafast":case "ultra_fast":
-                if(model!="gpt-6.2-astra"&&model!="gpt-6.2-sol")return null;
-                tier=3m;break;
-            default:return null;
-        }
-        bool longer=r.Input>272000;
-        decimal rate=input*tier*(longer?2m:1m);
-        decimal cached=rate*(model=="gpt-6-luna"?.1m:.05m);
-        decimal output=input*5m*tier*(longer?1.5m:1m);
-        long read=Math.Min(r.Input,Math.Max(0,r.Cached));
-        long write=Math.Min(r.Input-read,Math.Max(0,r.CacheWrite));
-        return ((r.Input-read-write)*rate+read*cached+write*rate*1.25m+r.Output*output)/1000000m;
-    }
-    internal static string Label(decimal? cny)
-    {
-        if(!cny.HasValue)return "估价缺失";
-        if(cny.Value>0&&cny.Value<.01m)return "<¥0.01";
-        return "约 ¥"+cny.Value.ToString("N2",CultureInfo.InvariantCulture);
-    }
-}
 
 // One interval per consecutive configuration in a turn, independently for each task.
 internal sealed class ModeInterval
@@ -425,6 +410,7 @@ internal sealed class Group
     internal long Recent,Total;
     internal string Speed,Model,Effort;
     internal decimal? Yuan;
+    internal CostBreakdown Cost;
     List<ModeInterval> history;
     internal List<ModeInterval> History {get{return history??(history=ModeInterval.Build(Items));}}
     Group(string id,List<Reading> data,Meter m,bool turns)
@@ -441,11 +427,22 @@ internal sealed class Group
         Model=Meter.ModelName(speed);
         Effort=Meter.EffortName(speed);
         Total=data.Sum(i=>i.Tokens);
-        decimal? dollars=0m;
-        foreach(var item in data)dollars+=ApiPrice.Dollars(item.Row);
-        Yuan=dollars*ApiPrice.YuanPerDollar;
+        Cost=CostBreakdown.Sum(data);
+        Yuan=Cost.MissingCount>0?(decimal?)null:Cost.Yuan;
         DateTime cutoff=now.AddSeconds(-60);
         Recent=data.Where(i=>i.At>cutoff && i.At<=now).Sum(i=>i.Tokens);
+    }
+    internal void UpdateSpeed(DateTime now)
+    {
+        Recent=0;
+        var start=now.AddSeconds(-60);
+        for(int i=Items.Count-1;i>=0&&Items[i].At>start;i--)
+            if(Items[i].At<=now)Recent+=Items[i].Tokens;
+    }
+    internal static List<Group> ByCost(Meter m,List<Reading> items)
+    {
+        return items.GroupBy(i=>i.Chat).Select(g=>new Group(g.Key,g.ToList(),m,false))
+            .OrderByDescending(g=>g.Cost.PricedCount>0).ThenByDescending(g=>g.Cost.Yuan).ThenByDescending(g=>g.Last).ToList();
     }
     // The list always covers local history, independently of the chart range.
     internal static List<Group> Build(Meter m,bool turns,int sort)
@@ -475,9 +472,10 @@ internal sealed class SpanData
     {
         AllTime=minutes<0&&!mark.HasValue;
         Start=AllTime?(m.All.Count>0?m.All[0].At:m.Start):mark??(minutes==0?m.Start:m.Now.AddMinutes(-minutes));
-        if(!AllTime&&Start<m.Start)Start=m.Start;
+        if(minutes==0&&!mark.HasValue&&!m.Valid)Start=m.Now.AddDays(-7);
+        if(!AllTime&&m.Valid&&Start<m.Start)Start=m.Start;
         Seconds=Math.Max(1,(m.Now-Start).TotalSeconds);
-        Items=AllTime?m.All:m.Events.Where(i=>i.At>=Start).ToList();
+        Items=AllTime?m.All:(m.Valid?m.Events:m.All).Where(i=>i.At>=Start).ToList();
         Tokens=Items.Sum(i=>i.Tokens);
         Value=Items.Sum(i=>i.Value);Mixed=Items.Any(i=>i.Value<=0);
         if(Seconds>=60 && m.Calibrated && !Mixed && !AllTime && m.Errors==0)

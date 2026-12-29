@@ -9,6 +9,49 @@ class IncrementTest {
     static string Count(long t,long last,int remain,string bucket="codex"){
         return Row("event_msg", "\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":"+t+",\"cached_input_tokens\":"+(t/2)+",\"output_tokens\":"+t+"},\"last_token_usage\":{\"input_tokens\":"+last+",\"cached_input_tokens\":"+(last/2)+",\"output_tokens\":"+last+"}},\"rate_limits\":{\"limit_id\":\""+bucket+"\",\"primary\":{\"window_minutes\":300,\"used_percent\":1},\"secondary\":{\"window_minutes\":10080,\"used_percent\":"+remain+",\"resets_at\":"+DateTimeOffset.UtcNow.AddDays(4).ToUnixTimeSeconds()+"}}");}
     static void Confirm(bool cond, string why){if(!cond)throw new Exception("FAILED "+why);Console.WriteLine("OK "+why);}
+    static void ZstdFixture(string path,string text){
+        // A single-segment Zstandard frame containing one raw block.
+        byte[] bytes=Encoding.UTF8.GetBytes(text);
+        if(bytes.Length>131072)throw new ArgumentException();
+        using(var w=new BinaryWriter(File.Create(path))){
+            w.Write(0xFD2FB528u);w.Write((byte)0xA0);w.Write(bytes.Length);
+            int header=(bytes.Length<<3)|1;
+            w.Write((byte)header);w.Write((byte)(header>>8));w.Write((byte)(header>>16));
+            w.Write(bytes);
+        }
+    }
+    static string Raw(string id,int amount){
+        return Row("token_usage_record","\"response_id\":\""+id+"\",\"root_turn_id\":\"r\",\"model\":\"gpt-6.3-astra\",\"usage\":{\"input_tokens\":"+amount+",\"output_tokens\":"+amount+"}");
+    }
+    static void ArchiveTests(){
+        string root=Path.GetFullPath(Path.Combine("readtest_inputs","multi"));
+        string dir=Path.Combine(root,"sessions"),archive=Path.Combine(root,"archived_sessions");
+        Directory.CreateDirectory(dir);Directory.CreateDirectory(archive);
+        string cache=Path.Combine(root,"cache");
+        string log=Path.Combine(dir,"one.jsonl");
+        string archived=Path.Combine(archive,"other-name.jsonl.zst");
+        string history=Path.Combine(archive,"third.jsonl.zst");
+        string meta=Row("session_meta","\"id\":\"sample\",\"creator_account_id\":\"fake-account-for-cache-review\"");
+        string start=meta+Row("turn_context","\"turn_id\":\"r\",\"model\":\"gpt-6.3-astra\",\"service_tier\":\"default\"");
+        string a=start+Raw("normal",10)+Count(10,10,4);
+        string b=start+Raw("normal-2",3)+Count(13,3,5);
+        File.WriteAllText(log,a);File.SetLastWriteTimeUtc(log,DateTime.UtcNow.AddMinutes(-5));
+        ZstdFixture(archived,a);ZstdFixture(history,b.TrimEnd());
+        var reader=new UsageReader(root,cache);
+        var rows=reader.Scan();
+        Confirm(reader.Errors==0&&reader.CompressedFiles==2&&reader.DuplicateCount==1,"dedupe plain + Zstandard archive across renamed paths");
+        Confirm(rows.Count==2&&rows.Sum(x=>x.Input)==13,"same session continuation shard preserved");
+        Confirm(rows.All(x=>x.ShortUsed==1&&x.Used>=4),"separate 5h and weekly windows");
+        reader=new UsageReader(root,cache);rows=reader.Scan();
+        Confirm(reader.CacheHits==3&&rows.Sum(x=>x.Input)==13,"encrypted cache reload");
+        Confirm(Directory.GetFiles(cache,"*.bin").All(f=>!Encoding.UTF8.GetString(File.ReadAllBytes(f)).Contains("fake-account-for-cache-review")),"no plaintext account in cache");
+        File.AppendAllText(log,Raw("appended",5)+Count(15,5,5));
+        rows=reader.Scan();
+        Confirm(rows.Sum(x=>x.Input)==18&&reader.CacheHits==2,"append after cache retains prior counters");
+        foreach(var f in Directory.GetFiles(cache,"*.bin")) File.WriteAllBytes(f,new byte[]{1,2,3});
+        reader=new UsageReader(root,cache);rows=reader.Scan();
+        Confirm(reader.Errors==0&&reader.CacheHits==0&&rows.Sum(x=>x.Input)==18,"bad cache falls back to source");
+    }
     static void Main(){
         var home="readtest_inputs"; Directory.CreateDirectory(home+"\\sessions");
         var p=home+"\\sessions\\rollout-x.jsonl";
@@ -21,7 +64,7 @@ class IncrementTest {
         string half=Count(33,5,10);
         File.WriteAllText(p,m+half.Substring(0,200));
         File.WriteAllText(home+"\\session_index.jsonl","{\"id\":\"child\",\"thread_name\":\"cw\"}\n");
-        var r=new UsageReader(home);
+        var r=new UsageReader(home,null);
         var v=r.Scan();
         Confirm(r.Errors==0&&r.Titles["child"]=="cw", "titles");
         Confirm(v.Count==2&&v[0].Input==7&&v[0].Output==7&&v[1].Input==0&&v[1].Output==0,"dedupe, fork, large irrelevant lines");
@@ -45,5 +88,23 @@ class IncrementTest {
         Confirm(v.Count==1&&v.Last().Input==4&&v.Last().Used==1,"log replacement");
         File.AppendAllText(p,Count(10,6,2).Replace("\"cached_input_tokens\":5","\"cached_input_tokens\":5,\"cache_write_input_tokens\":2"));
         Confirm(r.Scan().Last().CacheWrite==2,"read cache write tokens separately");
+        File.AppendAllText(p,Raw("extra",11));
+        Confirm(!r.Scan().Any(x=>x.Compaction),"raw responses alone never inflate usage");
+        string marker=Row("compacted","\"message\":\""+new String('c',1200000)+"\",\"compaction_response_id\":\"extra\"");
+        File.AppendAllText(p,marker+Count(10,6,2));
+        v=r.Scan();
+        Confirm(v.Where(x=>x.Compaction).Single().Input==11&&v.Where(x=>!x.Compaction).Sum(x=>x.Input)==10,"large compaction marker and unchanged snapshot");
+        File.AppendAllText(p,Raw("unrelated",111)+marker);
+        Confirm(r.Scan().Count(x=>x.Compaction)==1,"mismatched id after megabyte payload is excluded");
+        File.AppendAllText(p,Raw("unrelated",222)+Row("compacted","\"compaction_response_id\": \"another\""));
+        Confirm(r.Scan().Count(x=>x.Compaction)==1,"small marker response id must match");
+        File.AppendAllText(p,Raw("extra",11)+Row("compacted","\"message\":\"\""));
+        Confirm(r.Scan().Count(x=>x.Compaction)==1&&r.DuplicateCount==1,"duplicate compaction response id");
+        File.AppendAllText(p,Raw("included",7)+Row("compacted","\"message\":\"\"")+Count(17,7,3));
+        v=r.Scan();
+        Confirm(v.Count(x=>x.Compaction)==1&&v.Where(x=>!x.Compaction).Sum(x=>x.Input)==17,"counted compression excluded from extras");
+        File.AppendAllText(p,Row("event_msg","\"type\":\"token_count\",\"rate_limits\":{\"secondary\":{\"window_minutes\":300,\"used_percent\":32.5,\"resets_at\":1700000000}}"));
+        v=r.Scan();Confirm(v.Last().ShortUsed==32.5&&v.Last().ShortReset==1700000000&&v.Last().Used<0,"short-only secondary snapshot");
+        ArchiveTests();
     }
 }
