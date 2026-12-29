@@ -12,7 +12,7 @@ using System.Reflection;
 
 [assembly: AssemblyTitle("Codex 周额度")]
 [assembly: AssemblyDescription("本机用量与分任务估算")]
-[assembly: AssemblyVersion("10.0.0.0")]
+[assembly: AssemblyVersion("11.0.0.0")]
 
 internal sealed partial class Dashboard : Form
 {
@@ -368,9 +368,12 @@ internal sealed partial class Dashboard : Form
         Txt(m.Valid?"本周已用":"本机累计",mid,65,last-mid,22,15,Gray,true);
         Txt(Meter.Units(m.Valid?m.WeeklyTokens:m.All.Sum(r=>r.Tokens)),mid-2,90,last-mid,44,smallSize,Ink,true,0,true);
         Txt(m.Valid&&m.FullTokens>0?"满周约 "+Meter.Units(m.FullTokens):m.Valid?"满周待估算":"本机 Token",mid,134,last-mid,23,13,Gray);
-        Txt("距周重置",last,65,RightEdge-last,22,15,Gray,true);
-        Txt(ResetCountdown(),last-2,90,RightEdge-last+5,44,smallSize-1,Ink,true);
-        Txt(m.Valid?m.Reset.ToString("M/d HH:mm")+" 重置":"等待记录",last,134,RightEdge-last+3,23,13,Gray);
+        var f=m.Outlook;
+        bool hover=Hot(last-6,60,RightEdge-last+10,98,delegate{Navigate(3);});
+        if(hover)Block(last-6,60,RightEdge-last+10,98,Light,6);
+        Txt(f.Early?"预计下次刷新":"距周重置",last,65,RightEdge-last,22,15,Gray,true);
+        Txt(f.Early?f.EarlyDay:ResetCountdown(),last-2,90,RightEdge-last+5,44,smallSize-1,Ink,true);
+        Txt(f.Early?f.EarlyDate.ToString("M/d")+" · "+f.EarlyRange:m.Valid?m.Reset.ToString("M/d HH:mm")+" 重置":"等待记录",last,134,RightEdge-last+3,23,narrow?12:13,Gray);
         Block(left,164,Inner,5,Light,2.5f);
         if(m.Valid&&m.Estimate>0){
             float fill=Math.Max(5,(float)(Inner*m.Estimate/100));
@@ -616,7 +619,7 @@ internal sealed partial class Dashboard : Form
         if(m==null||d==null){Empty();return;}
         int cut=85+Math.Max(0,(H-168)/3);
         Txt(m.Display,11,35,W/2+22,cut-36,Math.Min(36,(W/2+12)/6),m.Outlook.WeekStale?Warn:Teal,true,0,true);
-        Txt("距周重置 "+ResetCountdown(),W/2,cut-49,W/2-14,23,14,Ink,true,2);
+        Txt(m.Outlook.Early?"预计刷新 · "+m.Outlook.EarlyDay:"距周重置 "+ResetCountdown(),W/2,cut-49,W/2-14,23,14,Ink,true,2);
         Txt(m.Valid?"官方周剩余 "+m.Remaining+" · "+Fresh(m.Snapshot):"暂无周额度快照",W/2,cut-27,W/2-14,22,13,Gray,false,2);
         Line(17,cut,W-17,cut,Muted);
         int a=cut+3+(H-cut-83)/5,b=cut+(H-cut)/2-13,c=H-29;
@@ -625,7 +628,7 @@ internal sealed partial class Dashboard : Form
         Txt("每小时 "+Hour()+" Token",14,b,W/2+17,24,14,Gray);
         Txt("周额度消耗 "+Share()+"/时",W/2+12,b,W/2-26,24,14,Gray,false,2);
         Txt(failure!=null?"读取异常":(d.ResetsFirst?"先重置 · 理论 ":"预计还能用  ")+TimeLeft(),14,c,W/2+25,22,14,m.Errors>0||failure!=null?Warn:Teal,true);
-        Txt(m.Valid?m.Reset.ToString("M/d HH:mm")+" 重置":"",W/2+21,c,W/2-35,22,13,Gray,false,2);
+        Txt(m.Outlook.Early?m.Outlook.EarlyDate.ToString("M/d")+" · "+m.Outlook.EarlyRange:m.Valid?m.Reset.ToString("M/d HH:mm")+" 重置":"",W/2+21,c,W/2-35,22,13,Gray,false,2);
     }
     string DayLine()
     {
@@ -718,7 +721,7 @@ internal sealed partial class Dashboard : Form
     void Explain()
     {
         int top=68,step=Math.Min(114,(H-137)/5);
-        Info(top,"周额度与时长","周剩余的小数是本机估算。距周重置显示距离重置时刻还有多久。","预计还能用按所选时段的平均消耗推算，含空闲。若先重置会注明。");
+        Info(top,"周额度与时长","连续三天上午提前刷新后，首页会估计下一次。点击时间查看常规重置。","额外刷新时间仅供参考。预计还能用按选中时段的平均消耗推算。");
         Info(top+step,"图表与对话","时段仅影响图表和下方的时段指标，空闲时间也计入平均值。","列表绿色为最近 60 秒用量，累计值含子任务。1M 为百万，1B 为十亿。");
         Info(top+2*step,"模型与速度","当前设置取主对话最新记录。点开对话可按轮次查看历史和快速模式。","“数据状态”可查缓存、重复记录、上下文压缩用量和第三方许可。");
         Info(top+3*step,"API 人民币估价","费用页支持编辑及重载本机价表。部分缺价时只合计已知费用。","参考汇率为 1 美元兑 "+ApiPrice.YuanPerDollar.ToString("0.####")+" 元。金额与实际订阅扣款无关。");
@@ -749,6 +752,10 @@ internal sealed partial class Dashboard : Form
     {
         m=data;Rebuild();
         Shot(path+"main",658,790,1);
+        m=Demo.Create(true);Rebuild();Shot(path+"early",658,790,1);Shot(path+"earlymin",488,554,1);
+        small=true;Shot(path+"earlymini",376,168,1);small=false;
+        Navigate(3);Shot(path+"earlydata",488,554,1);Navigate(0);
+        m=data;Rebuild();
         Navigate(2);Shot(path+"fees",658,790,1);Shot(path+"cmin",488,554,1);
         Navigate(3);Shot(path+"data",488,554,1);Navigate(0);
         compare=true; Shot(path+"compare",604,728,1); Shot(path+"comparemin",488,554,1); Shot(path+"compare125",604,728,1.25f); compare=false;
@@ -782,7 +789,7 @@ internal static class App
 #else
         ApiPrice.Reload();
         bool first;
-        string name="Local\\CodexUsageMeter-v10-"+System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+        string name="Local\\CodexUsageMeter-v11-"+System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
         using(var wake=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,name,out first)){
             if(!first){wake.Set();return;}
             using(var form=new Dashboard(home,false))

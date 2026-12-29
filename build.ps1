@@ -30,7 +30,7 @@ try {
         Invoke-CheckedProgram .\ReaderTest.exe
         Invoke-Compiler /out:EngineTest.exe ..\EngineTest.cs @core
         Invoke-CheckedProgram .\EngineTest.exe
-        Invoke-Compiler /out:ForecastTest.exe ..\ForecastTest.cs @core
+        Invoke-Compiler /out:ForecastTest.exe ..\ForecastTest.cs ..\Desktop.cs @core
         Invoke-CheckedProgram .\ForecastTest.exe
         Invoke-Compiler /out:PricingTest.exe ..\PricingTest.cs @core
         Invoke-CheckedProgram .\PricingTest.exe

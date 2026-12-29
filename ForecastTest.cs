@@ -81,9 +81,54 @@ internal static class ForecastTest
         Check(local.HasLocal && !local.Valid && span.Tokens == 125, "local usage survives missing weekly snapshot");
         Check(Double.IsNaN(local.Outlook.ResetHours) && Double.IsNaN(span.HoursLeft), "no fabricated countdown or forecast");
     }
+    static UsageRow Sample(DateTime at,DateTime end,int used)
+    {
+        return new UsageRow{FileId="test",Account="account",Plan="demo",Time=at,Used=used,
+            Reset=Meter.Unix(end),Model="gpt-6.3-astra",Tier="default",Input=100};
+    }
+    static void CheckEarly()
+    {
+        var day=Now.Date;
+        var rows=new List<UsageRow>();
+        var names=new Dictionary<string,string>();
+        for(int i=-3;i<=0;i++){
+            DateTime start=day.AddDays(i).AddHours(9).AddMinutes(15+i*7);
+            rows.Add(Sample(start,start.AddDays(7),0));
+            rows.Add(Sample(day.AddDays(i).AddHours(21),start.AddDays(7),30));
+            if(i<0)rows.Add(Sample(day.AddDays(i+1).AddHours(8).AddMinutes(5),start.AddDays(7),32));
+        }
+        var tonight=day.AddHours(21.5);
+        var app=Meter.Build(rows,names,tonight,0);
+        Check(Desktop.Hint(app,app.Outlook).Contains("预计")&&Desktop.Hint(app,app.Outlook).Contains(day.AddDays(1).ToString("M/d")),
+              "three consecutive early refreshes show the next morning as an estimate");
+        Check(app.Outlook.EarlyDay=="明天上午"&&app.Outlook.EarlyRange.StartsWith("约 "),"estimate carries date and an approximate range");
+        var tomorrow=day.AddDays(1);
+        var morning=app.Advance(tomorrow.AddHours(8.5));
+        Check(morning.Outlook.EarlyDay=="今天上午"&&morning.Outlook.EarlyRange=="待确认","midnight cannot roll an unconfirmed estimate forward");
+        Check(morning.Reset==app.Reset&&morning.Used==30&&morning.WeeklyTokens==app.WeeklyTokens,"no speculative credits or new cycle");
+        var late=app.Advance(tomorrow.AddHours(13));
+        Check(late.Outlook.EarlyDay=="待确认"&&!late.Outlook.ResetNote(late).Contains("预计"),"after noon without data, wait for confirmation");
+        Check(!app.Advance(tomorrow.AddDays(1)).Outlook.Early,"stale prediction expires");
+        Check(!Meter.Build(rows,names,tonight,1).Outlook.Early,"incomplete logs suppress extra forecast");
+        Check(!Meter.Build(rows.GetRange(3,rows.Count-3),names,tonight,0).Outlook.Early,"two early resets are not enough");
+        rows.Add(Sample(tomorrow.AddHours(12.5),app.Reset,32));
+        var missed=Meter.Build(rows,names,tomorrow.AddHours(13),0);
+        Check(!missed.Outlook.Early&&missed.Reset==app.Reset&&missed.Used==32,"unchanged cycle after expected window restores regular deadline");
+        rows.RemoveAt(rows.Count-1);
+        var next=tomorrow.AddHours(9);
+        rows.Add(Sample(next,next.AddDays(7),0));
+        var renewed=Meter.Build(rows,names,next.AddMinutes(3),0);
+        Check(renewed.Reset==next.AddDays(7)&&renewed.Used==0&&renewed.WeeklyTokens==100,"fresh evidence starts an actual new cycle");
+        Check(renewed.Outlook.EarlyDate==tomorrow.AddDays(1),"new evidence permits a new projection");
+        rows.RemoveAt(rows.Count-1);
+        rows[rows.Count-2].Used=29;
+        Check(!Meter.Build(rows,names,tonight,0).Outlook.Early,"later deadline without quota refill is not a reset");
+        rows[rows.Count-2].Used=0;rows[3].Plan=rows[4].Plan=rows[5].Plan="other";
+        Check(!Meter.Build(rows,names,tonight,0).Outlook.Early,"do not combine daily readings across plans");
+    }
     static void Main()
     {
-        CheckRanges(); CheckEvidence();
+        CheckRanges(); CheckEvidence(); CheckEarly();
         Console.WriteLine("TOTAL " + count);
     }
 }

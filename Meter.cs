@@ -58,6 +58,8 @@ internal sealed class Cycle
     internal long Stamp,Tokens;
     internal DateTime First,Last;
     internal int FirstUsed;
+    internal DateTime LastSnapshot;
+    internal double LastUsed;
     internal History Track=new History();
     internal List<Band> Accepted=new List<Band>();
     internal double Scale;
@@ -303,6 +305,7 @@ internal sealed class Meter
                 }
                 if(Math.Abs(current.Stamp-r.Reset)<=90){
                     belongs=true;
+                    current.LastSnapshot=r.Time;current.LastUsed=r.Used;
                     m.Snapshot=r.Time;m.Used=r.Used;
                     m.Reset=Local(r.Reset);m.Start=Local(r.Reset-604800);
                 }

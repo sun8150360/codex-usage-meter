@@ -77,7 +77,7 @@ internal sealed class Desktop : IDisposable
             if(Scope!=key){Scope=key;Weekly=new Threshold();}
             string result="";
             if(weekly && Weekly.Cross(100-m.Used,m.Reset))
-                result="周额度剩余 "+m.Remaining+"，"+m.Reset.ToString("MM/dd HH:mm")+" 重置";
+                result="周额度剩余 "+m.Remaining+"，"+f.ResetNote(m);
             return result;
         }
         internal static Settings Read(string file)
@@ -273,7 +273,7 @@ internal sealed class Desktop : IDisposable
     {
         if(m==null || f==null)return "Codex 周额度 · 暂无记录";
         string week=m.Valid?m.Remaining+(f.WeekStale?"（旧）":""):"—";
-        return "Codex 周剩余 "+week+(m.Valid?" · "+m.Reset.ToString("M/d HH:mm")+" 重置":"")+(m.Errors>0?" · 读取异常":"");
+        return "Codex 周剩余 "+week+(m.Valid?" · "+f.ResetNote(m):"")+(m.Errors>0?" · 读取异常":"");
     }
     public void Update(Meter m, Forecast f, bool compact)
     {

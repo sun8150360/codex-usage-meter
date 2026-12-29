@@ -87,12 +87,12 @@ internal sealed partial class Dashboard
     }
     void DataPage()
     {
-        int gap=Math.Min(95,(H-168)/5);
-        Txt("本机读取状态",Side,64,Inner-190,34,20,Ink,true);
+        int gap=Math.Min(95,(H-165)/6);
+        Txt("刷新与数据状态",Side,64,Inner-190,34,20,Ink,true);
         Btn("重新读取",RightEdge-166,66,86,30,Fetch);
         Btn("返回",RightEdge-73,66,73,30,delegate{Navigate(0);});
-        ForecastLine(112,gap,"最近成功扫描",Fresh(m.Now),
-            (failure!=null?"扫描失败，保留上次读数。":"")+"上次周额度快照  "+Fresh(m.Snapshot));
+        ForecastLine(112,gap,"常规周重置",m.Valid?m.Reset.ToString("M/d HH:mm")+" · "+ResetCountdown():"待更新",
+            (failure!=null?"扫描失败，保留上次读数。":"")+"周额度记录 "+Fresh(m.Snapshot)+"   ·   本机扫描 "+Fresh(m.Now));
         ForecastLine(112+gap,gap,"历史与归档",m.CompressedFiles+" 份压缩文件",
             "扫描错误 "+m.Errors+" 项   ·   跳过重复 "+m.Duplicates+" 条   ·   加载缓存 "+m.CacheHits+" 份");
         ForecastLine(112+2*gap,gap,"累计普通用量",Meter.Units(m.All.Sum(r=>r.Tokens))+" Token",
@@ -101,6 +101,9 @@ internal sealed partial class Dashboard
             "共 "+m.Compactions.Count+" 次额外压缩，未加入普通用量、额度预测和 API 金额。");
         ForecastLine(112+4*gap,gap,"估算依据",m.Basis,
             "快照超过 60 分钟暂停预测。官方整数与本机估算可能因记账延迟而不同。");
+        ForecastLine(112+5*gap,gap,"额外刷新",m.Outlook.Early?m.Outlook.ResetNote(m):"暂无可靠时间",
+            m.Outlook.Early?"按最近连续三天上午的提前刷新推测。确切时间与到账情况以新记录为准。":
+            "临时活动可能早于周重置。检测到新周期后自动更新，不预先增加余额。");
         Btn("第三方许可",Side,H-47,100,30,Licenses);
         Txt("缓存仅供本机当前 Windows 用户读取",Side+108,H-47,Inner-108,30,13,Gray,false,2);
     }
