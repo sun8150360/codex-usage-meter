@@ -276,6 +276,13 @@ internal sealed class Meter
         var related=rows.Where(r=>String.Equals(m.Account,r.Account,StringComparison.Ordinal)).ToList();
         UsageRow last=related.LastOrDefault(HasWeek)??newest;
         m.Plan=String.IsNullOrEmpty(newest.Plan)?last.Plan:newest.Plan;
+        // Some quota snapshots omit plan_type. Only borrow an explicit label
+        // from this account and this weekly window, never from an older cycle.
+        if(String.IsNullOrWhiteSpace(m.Plan)&&HasWeek(last)){
+            var known=related.LastOrDefault(r=>HasWeek(r)&&!r.Compaction&&
+                !String.IsNullOrWhiteSpace(r.Plan)&&Math.Abs(r.Reset-last.Reset)<=90);
+            if(known!=null)m.Plan=known.Plan;
+        }
         m.Start=now.AddDays(-7);
         if(settings!=null)foreach(var s in settings){
             if(s.Time>now||s.Account!=m.Account||String.IsNullOrEmpty(s.FileId)||!String.IsNullOrEmpty(s.ParentId))continue;
@@ -293,7 +300,11 @@ internal sealed class Meter
         foreach(var r in related)
         {
             double w=Weight(r);
-            bool same=!r.Compaction&&(r.Plan==m.Plan||(String.IsNullOrEmpty(r.Plan)&&r.Reset==0&&current!=null));
+            bool unlabeled=String.IsNullOrWhiteSpace(r.Plan);
+            bool inWindow=HasWeek(r)&&(Math.Abs(r.Reset-last.Reset)<=90||
+                (current!=null&&Math.Abs(r.Reset-current.Stamp)<=90));
+            bool same=!r.Compaction&&(r.Plan==m.Plan||
+                (unlabeled&&(inWindow||(r.Reset==0&&current!=null))));
             bool belongs=false;
             if(same&&HasWeek(r)&&r.Time>=Local(r.Reset-604890)&&r.Time<Local(r.Reset))
             {

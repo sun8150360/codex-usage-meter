@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
@@ -51,7 +52,8 @@ internal sealed class Desktop : IDisposable
         internal bool Cross(double left, DateTime reset)
         {
             long stamp=Meter.Unix(reset);
-            if(Reset<stamp-90 || Reset>stamp+90){Reset=stamp;Stage=0;}
+            if(stamp<Reset-90)return false;
+            if(stamp>Reset+90){Reset=stamp;Stage=0;}
             int next=left<=0?4:left<=5?3:left<=10?2:left<=20?1:0;
             if(next<=Stage)return false;
             Stage=next;
@@ -64,21 +66,46 @@ internal sealed class Desktop : IDisposable
         public bool Pinned, Compact, Alerts=true;
         public string Scope;
         public Threshold Weekly=new Threshold();
+        public Dictionary<string,Threshold> AlertHistory=new Dictionary<string,Threshold>();
         public Settings() {}
+        static string Fingerprint(string value)
+        {
+            using(var hash=SHA256.Create())
+                return Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(value)));
+        }
+        Threshold ForAccount(Meter m)
+        {
+            // Changing plan metadata must not change the identity of the weekly allowance.
+            string key=Fingerprint("weekly\n"+m.Account);
+            Threshold saved;
+            if(AlertHistory.TryGetValue(key,out saved)&&saved!=null)return saved;
+            // Import v11's last saved threshold, including alerts sent on blank-plan events.
+            if(Scope==Fingerprint(m.Account+"\n"+m.Plan)||Scope==Fingerprint(m.Account+"\n")){
+                saved=Weekly;
+                Scope=null;
+                Weekly=new Threshold();
+            }else saved=new Threshold();
+            // Only keep the latest week per account. Limit the preferences file size.
+            if(AlertHistory.Count>=64){
+                string oldest=null;
+                foreach(var entry in AlertHistory)
+                    if(oldest==null||entry.Value==null||entry.Value.Reset<AlertHistory[oldest].Reset){
+                        oldest=entry.Key;
+                        if(entry.Value==null)break;
+                    }
+                if(oldest!=null)AlertHistory.Remove(oldest);
+            }
+            AlertHistory[key]=saved;
+            return saved;
+        }
         // Use official readings rather than inferred decimals for low-quota alerts.
         internal string Message(Meter m, Forecast f)
         {
             if(!Alerts || m==null || f==null || m.Errors!=0)return "";
             bool weekly=m.Valid && !f.WeekStale && m.Snapshot!=DateTime.MinValue;
             if(!weekly)return "";
-            string key;
-            using(var hash=SHA256.Create())
-                key=Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(m.Account+"\n"+m.Plan)));
-            if(Scope!=key){Scope=key;Weekly=new Threshold();}
-            string result="";
-            if(weekly && Weekly.Cross(100-m.Used,m.Reset))
-                result="周额度剩余 "+m.Remaining+"，"+f.ResetNote(m);
-            return result;
+            if(!ForAccount(m).Cross(100-m.Used,m.Reset))return "";
+            return "周额度剩余 "+m.Remaining+"，"+f.ResetNote(m);
         }
         internal static Settings Read(string file)
         {
@@ -86,7 +113,7 @@ internal sealed class Desktop : IDisposable
                 var fi=new FileInfo(file);
                 if(fi.Exists && fi.Length<16384 && (fi.Attributes&FileAttributes.ReparsePoint)==0){
                     var s=new JavaScriptSerializer().Deserialize<Settings>(File.ReadAllText(file));
-                    if(s!=null&&s.Weekly!=null)return s;
+                    if(s!=null&&s.Weekly!=null&&s.AlertHistory!=null)return s;
                 }
             }catch(Exception){ /* Missing or damaged preferences must not block startup. */ }
             return new Settings();

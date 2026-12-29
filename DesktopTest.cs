@@ -1,6 +1,9 @@
 using System;
 using System.Drawing;
 using System.IO;
+using System.Collections.Generic;
+using System.Security.Cryptography;
+using System.Text;
 
 // Exercise thresholds, local settings, geometry and icon creation without
 // registering a shell icon, displaying a window or posting any notification.
@@ -9,13 +12,59 @@ internal static class DesktopTest
     static int count;
     static void Check(bool ok, string label)
     {
-        if(!ok)throw new Exception(label);
+        if(!ok){Console.WriteLine("FAILED "+label);Environment.Exit(1);}
         Console.WriteLine("PASS "+label);
         count++;
+    }
+    static void CheckPlanChanges(DateTime now)
+    {
+        var cfg=new Desktop.Settings();
+        var rows=new List<UsageRow>();
+        var titles=new Dictionary<string,string>();
+        int messages=0;
+        bool stable=true;
+        long reset=Meter.Unix(now.AddDays(3));
+        for(int i=0;i<32;i++){
+            rows.Add(new UsageRow{Time=now.AddSeconds(i),Account="synthetic",FileId="sample",
+                Plan=i%2==0?"prolite":"",Input=100,Used=i==0?80:82,Reset=reset+(i%2)*21});
+            var data=Meter.Build(rows,titles,now.AddSeconds(i),0);
+            if(cfg.Message(data,data.Outlook)!="")messages++;
+            stable&=data.Plan=="prolite"&&data.WeeklyTokens==(i+1)*100&&data.Snapshot==rows[i].Time;
+        }
+        Check(messages==1,"20 to 18 percent, alternating plan metadata triggers once, got "+messages);
+        Check(stable,"missing plan preserves this account's current snapshot and all tokens");
+        var m=Meter.Build(rows,titles,now.AddSeconds(31),0);
+        m.Plan="changed";
+        Check(cfg.Message(m,m.Outlook)=="","plan label alone cannot rearm alerts");
+        m.Used=90;
+        Check(cfg.Message(m,m.Outlook).Contains("10%"),"next threshold still fires");
+        m.Account="another";
+        Check(cfg.Message(m,m.Outlook).Contains("10%"),"new account gets independent alerts");
+        m.Account="synthetic";
+        Check(cfg.Message(m,m.Outlook)=="","switching back cannot replay the same warning");
+        var current=m.Reset;
+        m.Reset=current.AddDays(1);m.Used=81;
+        Check(cfg.Message(m,m.Outlook).Contains("19%"),"newly observed reset permits fresh warnings");
+        m.Reset=current;m.Used=96;
+        Check(cfg.Message(m,m.Outlook)=="","late previous-cycle snapshot is ignored");
+        m.Reset=current.AddDays(1);m.Used=82;
+        Check(cfg.Message(m,m.Outlook)=="","late snapshot cannot rearm the current 20 percent alert");
+        m.Reset=current;
+        foreach(string plan in new[]{"prolite",""}){
+            var old=new Desktop.Settings();
+            using(var sha=SHA256.Create())
+                old.Scope=Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes("synthetic\n"+plan)));
+            old.Weekly.Reset=reset;old.Weekly.Stage=1;
+            m.Plan="prolite";m.Used=82;
+            Check(old.Message(m,m.Outlook)=="","upgrade keeps a previous warning, including a blank plan");
+            m.Used=95;
+            Check(old.Message(m,m.Outlook).Contains("5%"),"lower warning remains armed after upgrade");
+        }
     }
     static void Main()
     {
         var now=new DateTime(2026,6,18,15,0,0,DateTimeKind.Local);
+        CheckPlanChanges(now);
         var m=new Meter{Account="synthetic-user",Plan="test",Now=now,Reset=now.AddDays(3),Snapshot=now,Used=79};
         var f=new Forecast();
         var s=new Desktop.Settings();
@@ -62,6 +111,9 @@ internal static class DesktopTest
             s.Write(file);
             var saved=Desktop.Settings.Read(file);
             Check(saved.Pinned&&saved.Compact&&saved.Small.Height==110&&saved.Message(m,f)=="","restart preserves geometry and warning deduplication");
+            m.Account="synthetic-user";m.Plan=null;
+            Check(saved.Message(m,f)=="","restart with missing plan retains both accounts' thresholds");
+            m.Account="other-synthetic-user";m.Plan="test";
             Check(!File.ReadAllText(file).Contains("synthetic-user"),"settings omit raw account IDs");
             saved.Alerts=false;saved.Write(file);
             Check(!Desktop.Settings.Read(file).Alerts,"alert switch persisted");
