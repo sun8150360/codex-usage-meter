@@ -4,6 +4,7 @@ using System.IO;
 using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 // Exercise thresholds, local settings, geometry and icon creation without
 // registering a shell icon, displaying a window or posting any notification.
@@ -85,11 +86,65 @@ internal static class DesktopTest
         latest.Used=95;
         Check(s.Message(latest,latest.Outlook).Contains("5%"),"next lower alert still works after a delayed timestamp");
     }
-    static void Main()
+    static void CheckSingleInstance(DateTime now)
     {
+        string sid="test-"+Guid.NewGuid().ToString("N");
+        string file=Path.Combine(Path.GetTempPath(),sid+".json");
+        string[] names={@"Local\CodexUsageMeter-"+sid,@"Local\CodexUsageMeter-v12-"+sid,
+                        @"Local\CodexUsageMeter-v13-"+sid};
+        var m=new Meter{Account="test",Now=now,Snapshot=now,Reset=now.AddDays(3),Used=90};
+        var f=new Forecast();
+        var stale=Desktop.Settings.Read(file);
+        var owner=Desktop.Settings.Read(file);
+        Check(owner.Message(m,f)!="","owner crosses 10 percent");
+        owner.Pinned=true;owner.Alerts=false;
+        try{
+            owner.Write(file);
+            foreach(string name in names){
+                bool first,entered=false;
+                using(var old=new EventWaitHandle(false,EventResetMode.AutoReset,name,out first)){
+                    Desktop.RunSingle(sid,delegate{entered=true;stale.Write(file);});
+                    Check(first&&!entered&&old.WaitOne(0),"existing owner woken, no stale save "+name);
+                }
+            }
+            int starts=0;
+            Desktop.RunSingle(sid,wake=>{
+                starts++;
+                Desktop.RunSingle(sid,delegate{starts++;});
+                Check(starts==1&&wake()&&!wake(),"second launch wakes once");
+                foreach(string name in names){
+                    var probe=new System.Diagnostics.ProcessStartInfo(
+                        System.Reflection.Assembly.GetExecutingAssembly().Location,"--probe "+name);
+                    probe.UseShellExecute=false;
+                    using(var child=System.Diagnostics.Process.Start(probe))
+                        Check(child.WaitForExit(10000)&&child.ExitCode==0&&wake()&&!wake(),
+                            "owner handles cross-process wake "+name);
+                }
+            });
+            Desktop.RunSingle(sid,delegate{starts++;});
+            Check(starts==2,"exit releases every name for restart");
+            var saved=Desktop.Settings.Read(file);
+            Check(saved.Pinned&&!saved.Alerts,"second launch preserves preferences");
+            saved.Alerts=true;
+            Check(saved.AlertHistory.Count==1&&
+                new List<Desktop.Threshold>(saved.AlertHistory.Values)[0].LastAlert==Meter.Unix(now)&&
+                saved.Message(m,f)=="","restart retains alert clock and suppresses replay");
+        }finally{if(File.Exists(file))File.Delete(file);}
+    }
+    static void Main(string[] args)
+    {
+        // Reproduce the released launcher's create-or-wake in a separate process.
+        if(args.Length==2&&args[0]=="--probe"){
+            bool first;
+            using(var other=new EventWaitHandle(false,EventResetMode.AutoReset,args[1],out first)){
+                if(first||!other.Set())Environment.ExitCode=1;
+            }
+            return;
+        }
         var now=new DateTime(2026,6,18,15,0,0,DateTimeKind.Local);
         CheckPlanChanges(now);
         CheckDelayedSnapshots(now);
+        CheckSingleInstance(now);
         var m=new Meter{Account="synthetic-user",Plan="test",Now=now,Reset=now.AddDays(3),Snapshot=now,Used=79};
         var f=new Forecast();
         var s=new Desktop.Settings();

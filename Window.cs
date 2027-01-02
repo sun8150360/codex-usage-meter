@@ -788,16 +788,13 @@ internal static class App
         using(var form=new Dashboard("",true))form.Preview(Demo.Create(),"");
 #else
         ApiPrice.Reload();
-        bool first;
-        string name="Local\\CodexUsageMeter-v13-"+System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
-        using(var wake=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,name,out first)){
-            if(!first){wake.Set();return;}
+        Desktop.RunSingle(System.Security.Principal.WindowsIdentity.GetCurrent().User.Value, wake=>{
             using(var form=new Dashboard(home,false))
             using(var check=new Timer{Interval=350}){
-                check.Tick+=delegate{if(wake.WaitOne(0))form.RestoreFromTray();};
+                check.Tick+=delegate{if(wake())form.RestoreFromTray();};
                 check.Start();Application.Run(form);
             }
-        }
+        });
 #endif
     }
 }

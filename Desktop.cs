@@ -7,6 +7,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -25,6 +26,23 @@ internal sealed class Desktop : IDisposable
     Icon current;
     int iconNumber = -2;
     bool dimmed;
+
+    // Keep the primary name independent of AssemblyVersion. Hold the released
+    // aliases too, so v12/v13 can wake us even when they start second.
+    internal static void RunSingle(string sid, Action<Func<bool>> run)
+    {
+        var events=new List<EventWaitHandle>();
+        try{
+            foreach(string prefix in new[]{"","v12-","v13-"}){
+                bool first;
+                var wake=new EventWaitHandle(false,EventResetMode.AutoReset,
+                    @"Local\CodexUsageMeter-"+prefix+sid,out first);
+                events.Add(wake);
+                if(!first){wake.Set();return;}
+            }
+            run(()=>events.Exists(w=>w.WaitOne(0)));
+        }finally{foreach(var wake in events)wake.Dispose();}
+    }
 
     internal sealed class Placement
     {
